@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PDF to Clean Text</title>
+<link rel="icon" type="image/png" href="favicon.png">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
@@ -13,7 +14,9 @@
   * { box-sizing:border-box; }
   body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
   main { max-width:960px; margin:0 auto; padding:32px 20px 60px; }
-  h1 { font-size:22px; margin:0 0 4px; }
+  .brand { display:flex; align-items:center; gap:12px; margin:0 0 4px; }
+  .brand img { height:36px; width:auto; display:block; }
+  h1 { font-size:22px; margin:0; }
   .sub { color:var(--muted); margin:0 0 24px; }
   #drop { border:2px dashed var(--line); border-radius:12px; background:var(--card); padding:36px; text-align:center; cursor:pointer; transition:.15s; }
   #drop.over { border-color:var(--accent); }
@@ -38,7 +41,7 @@
 </head>
 <body>
 <main>
-  <h1>PDF / image to clean text</h1>
+  <div class="brand"><img src="kh-logo.png" alt="Kow Hock"><h1>PDF / image to clean text</h1></div>
   <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown for Hermes, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
 
   <div id="drop"><b>Drop PDFs or images here</b> or click to choose<br><span class="note">You can add several at once</span></div>
