@@ -6,6 +6,7 @@
 <title>PDF to Clean Text</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <style>
   :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e3e1dc; --accent:#FFC72C; --on-accent:#1d1d1b; --warn:#a15c07; --warnbg:#fdf4e7; }
   @media (prefers-color-scheme: dark) { :root { --bg:#161615; --card:#1f1f1d; --ink:#ecebe7; --muted:#9b9a95; --line:#33322f; --accent:#FFC72C; --on-accent:#1d1d1b; --warn:#f0b35a; --warnbg:#2b2416; } }
@@ -37,11 +38,11 @@
 </head>
 <body>
 <main>
-  <h1>PDF to clean text</h1>
-  <p class="sub">Turn invoices and delivery orders into small, tidy CSV / text / markdown for Hermes, so it doesn't spend tokens reading raw PDFs. Files stay on your computer.</p>
+  <h1>PDF / image to clean text</h1>
+  <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown for Hermes, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
 
-  <div id="drop"><b>Drop PDFs here</b> or click to choose<br><span class="note">You can add several at once</span></div>
-  <input id="file" type="file" accept="application/pdf" multiple hidden>
+  <div id="drop"><b>Drop PDFs or images here</b> or click to choose<br><span class="note">You can add several at once</span></div>
+  <input id="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden>
 
   <div class="bar">
     <div class="seg" id="fmt">
@@ -56,8 +57,8 @@
   <div id="stats"></div>
   <div id="warn"></div>
   <textarea id="out" spellcheck="false" placeholder="Output shows here. You can edit it before copying."></textarea>
-  <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes Hermes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON.</p>
-  <p class="note">Works on digital PDFs (text you can select). Scanned PDFs need OCR, which this version doesn't do yet.</p>
+  <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes Hermes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON. For images and scanned pages it assumes about 1,600 tokens per image for Hermes to view it.</p>
+  <p class="note">Digital PDFs (text you can select) are read exactly. Images and scanned PDFs are read with OCR (English text recognition, done in your browser), so check the numbers against the original. The first image takes a little longer because the OCR engine downloads once.</p>
 </main>
 <script>
 // ===== converter core: PDF text items -> clean structured doc =====
@@ -166,7 +167,7 @@ function convert(pages, fileName = "") {
     if (top && !/invoice|delivery order|quotation|receipt/i.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
   }
   if (pages.every(p => !p.items.some(i => i.str.trim())))
-    doc.warnings.push("No text found. This PDF looks scanned; OCR is needed.");
+    doc.warnings.push("No text found, even with OCR. The image may be too blurry, small or rotated.");
 
   let cols = null, seen = new Map();
   pages.forEach((page, pi) => {
@@ -292,32 +293,99 @@ function toMD(docs) {
 // ===== UI =====
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 const $ = id => document.getElementById(id);
-let docs = [], fmt = "csv", rawChars = 0;
-const SKILL_TOK = 5000, PER_FILE_TOK = 600;
+let docs = [], fmt = "csv", costTok = 0, usedPdfSkill = false;
+const SKILL_TOK = 5000, PER_FILE_TOK = 600, IMG_TOK = 1600;
+
+let ocrWorker = null, ocrLabel = "";
+async function getOcr() {
+  if (!ocrWorker) {
+    $("stats").textContent = "Loading OCR engine (first time only)…";
+    ocrWorker = await Tesseract.createWorker("eng", 1, {
+      logger: m => { if (m.status === "recognizing text") $("stats").textContent = `${ocrLabel} ${Math.round(m.progress * 100)}%`; }
+    });
+    // layout mode 4 (one column, mixed text sizes) keeps big letterhead titles and table rows together
+    await ocrWorker.setParameters({ tessedit_pageseg_mode: "4" });
+  }
+  return ocrWorker;
+}
+
+// OCR a canvas into the same {str,x,y,w,h} items the PDF reader gives (y measured upward, like PDF)
+async function ocrCanvas(canvas, label) {
+  const w = await getOcr();
+  ocrLabel = label; $("stats").textContent = label;
+  const { data } = await w.recognize(canvas);
+  const H = canvas.height, items = [];
+  for (const ln of data.lines || []) {
+    const ws = (ln.words || []).filter(wd => wd.text.trim());
+    // text size = median word height (ignores letters like g/p/y that stretch one word)
+    const hs = ws.map(wd => wd.bbox.y1 - wd.bbox.y0).sort((a, b) => a - b);
+    const h = hs[Math.floor(hs.length / 2)] || 10;
+    for (const wd of ws)
+      items.push({ str: wd.text, x: wd.bbox.x0, y: H - ln.bbox.y1, w: wd.bbox.x1 - wd.bbox.x0, h });
+  }
+  return { items, conf: Math.round(data.confidence || 0) };
+}
+
+async function imageToCanvas(file) {
+  const bmp = await createImageBitmap(file);
+  const s = Math.min(3, Math.max(1, 2000 / bmp.width)); // enlarge small pictures so OCR reads them better
+  const cv = document.createElement("canvas");
+  cv.width = Math.round(bmp.width * s); cv.height = Math.round(bmp.height * s);
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(bmp, 0, 0, cv.width, cv.height);
+  return cv;
+}
 
 async function readPdf(file) {
   const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-  const pages = [];
+  const pages = [], confs = [];
+  let raw = 0;
   for (let i = 1; i <= pdf.numPages; i++) {
-    const tc = await (await pdf.getPage(i)).getTextContent();
-    pages.push({ items: tc.items.filter(t => "str" in t).map(t => ({
+    const page = await pdf.getPage(i);
+    const tc = await page.getTextContent();
+    let items = tc.items.filter(t => "str" in t).map(t => ({
       str: t.str, x: t.transform[4], y: t.transform[5], w: t.width,
-      h: Math.hypot(t.transform[2], t.transform[3]) || t.height || 8 })) });
+      h: Math.hypot(t.transform[2], t.transform[3]) || t.height || 8 }));
+    if (!items.some(t => t.str.trim())) {
+      // scanned page: render it and OCR it
+      const vp = page.getViewport({ scale: 2.5 });
+      const cv = document.createElement("canvas");
+      cv.width = vp.width; cv.height = vp.height;
+      await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+      const r = await ocrCanvas(cv, `Reading scanned page ${i} of ${file.name}…`);
+      items = r.items; confs.push(r.conf);
+    } else raw += items.reduce((b, t) => b + t.str.length + 1, 0);
+    pages.push({ items });
   }
-  return pages;
+  return { pages, raw, confs };
 }
+
+async function readImage(file) {
+  const r = await ocrCanvas(await imageToCanvas(file), `Reading text from ${file.name}…`);
+  return { pages: [{ items: r.items }], raw: 0, confs: [r.conf] };
+}
+
+const isPdf = f => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+const isImg = f => /^image\/(png|jpeg|webp)$/.test(f.type) || /\.(png|jpe?g|webp)$/i.test(f.name);
 
 async function addFiles(files) {
   for (const f of files) {
-    if (f.type !== "application/pdf" && !/\.pdf$/i.test(f.name)) continue;
+    if (!isPdf(f) && !isImg(f)) continue;
     $("stats").textContent = `Reading ${f.name}…`;
     try {
-      const pages = await readPdf(f);
+      const { pages, raw, confs } = isPdf(f) ? await readPdf(f) : await readImage(f);
       const d = convert(pages, f.name);
-      rawChars += pages.reduce((a, p) => a + p.items.reduce((b, i) => b + i.str.length + 1, 0), 0);
+      if (confs.length) {
+        const c = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
+        d.warnings.unshift(`Read by OCR (confidence ${c}%). Check numbers against the original.`);
+      }
+      // what it would cost Hermes to read this file itself
+      if (isPdf(f)) usedPdfSkill = true;
+      costTok += (raw ? PER_FILE_TOK + Math.round(raw / 4 * 1.2) : 0) + confs.length * IMG_TOK;
       docs.push(d);
     } catch (e) {
-      docs.push({ file: f.name, fields: {}, items: [], totals: [], text: [], columns: [], warnings: ["Could not read this PDF: " + e.message] });
+      docs.push({ file: f.name, fields: {}, items: [], totals: [], text: [], columns: [], warnings: ["Could not read this file: " + e.message] });
     }
   }
   render();
@@ -341,10 +409,10 @@ function updateStats() {
   if (!docs.length) return;
   const outTok = Math.round($("out").value.length / 4);
   const rows = docs.reduce((a, d) => a + d.items.length, 0);
-  // Hermes reading the PDFs itself: skill instructions + tool calls + raw text as JSON (~20% extra for escaping/messy layout)
-  const pdfTok = SKILL_TOK + docs.length * PER_FILE_TOK + Math.round(rawChars / 4 * 1.2);
+  // Hermes reading the files itself: PDF skill instructions (once) + per-file tool calls + raw text as JSON, or ~1,600 per image it views
+  const pdfTok = (usedPdfSkill ? SKILL_TOK : 0) + costTok;
   const pct = Math.max(0, Math.round((1 - outTok / pdfTok) * 100));
-  $("stats").innerHTML = `${docs.length} file${docs.length > 1 ? "s" : ""} · ${rows} item rows · clean output ≈ <b>${outTok.toLocaleString()} tokens</b> · Hermes reading the PDFs ≈ ${pdfTok.toLocaleString()} tokens · about <b>${pct}% less</b>`;
+  $("stats").innerHTML = `${docs.length} file${docs.length > 1 ? "s" : ""} · ${rows} item rows · clean output ≈ <b>${outTok.toLocaleString()} tokens</b> · Hermes reading the files ≈ ${pdfTok.toLocaleString()} tokens · about <b>${pct}% less</b>`;
 }
 
 function save(blob, name) {
@@ -352,7 +420,7 @@ function save(blob, name) {
   a.href = URL.createObjectURL(blob); a.download = name; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
-const baseName = () => docs.length === 1 ? docs[0].file.replace(/\.pdf$/i, "") : "converted";
+const baseName = () => docs.length === 1 ? docs[0].file.replace(/\.(pdf|png|jpe?g|webp)$/i, "") : "converted";
 
 $("drop").onclick = () => $("file").click();
 $("file").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
@@ -393,7 +461,7 @@ $("xlsx").onclick = () => {
   XLSX.utils.book_append_sheet(wb, ws, "Items");
   XLSX.writeFile(wb, `${baseName()}.xlsx`);
 };
-$("clear").onclick = () => { docs = []; rawChars = 0; render(); };
+$("clear").onclick = () => { docs = []; costTok = 0; usedPdfSkill = false; render(); };
 $("out").oninput = updateStats;
 </script>
 </body>
