@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF to Clean Text</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e3e1dc; --accent:#FFC72C; --on-accent:#1d1d1b; --warn:#a15c07; --warnbg:#fdf4e7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161615; --card:#1f1f1d; --ink:#ecebe7; --muted:#9b9a95; --line:#33322f; --accent:#FFC72C; --on-accent:#1d1d1b; --warn:#f0b35a; --warnbg:#2b2416; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:960px; margin:0 auto; padding:32px 20px 60px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  #drop { border:2px dashed var(--line); border-radius:12px; background:var(--card); padding:36px; text-align:center; cursor:pointer; transition:.15s; }
+  #drop.over { border-color:var(--accent); }
+  #drop b { color:var(--ink); background:linear-gradient(transparent 60%, var(--accent) 60%); }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:20px 0 10px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { border:0; background:var(--card); color:var(--ink); padding:7px 14px; cursor:pointer; font:inherit; }
+  .seg button.on { background:var(--accent); color:var(--on-accent); }
+  .btn { border:1px solid var(--line); background:var(--card); color:var(--ink); padding:7px 14px; border-radius:8px; cursor:pointer; font:inherit; }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:var(--on-accent); font-weight:600; }
+  .btn:disabled { opacity:.45; cursor:default; }
+  .spacer { flex:1; }
+  #stats { color:var(--muted); font-size:13px; margin-bottom:8px; }
+  #stats b { color:var(--ink); }
+  #warn { background:var(--warnbg); color:var(--warn); border-radius:8px; padding:10px 14px; font-size:13px; margin-bottom:10px; display:none; }
+  #warn ul { margin:4px 0 0; padding-left:18px; }
+  #out { width:100%; min-height:360px; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--ink); padding:14px; font:13px/1.55 ui-monospace,Menlo,Consolas,monospace; white-space:pre; resize:vertical; }
+  .opts { display:flex; flex-wrap:wrap; gap:8px 24px; font-size:13px; color:var(--muted); margin-bottom:10px; }
+  .opts input[type=number] { width:110px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); font:inherit; }
+  .note { color:var(--muted); font-size:12px; margin-top:10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>PDF to clean text</h1>
+  <p class="sub">Turn invoices and delivery orders into small, tidy CSV / text / markdown for Hermes, so it doesn't spend tokens reading raw PDFs. Files stay on your computer.</p>
+
+  <div id="drop"><b>Drop PDFs here</b> or click to choose<br><span class="note">You can add several at once</span></div>
+  <input id="file" type="file" accept="application/pdf" multiple hidden>
+
+  <div class="bar">
+    <div class="seg" id="fmt">
+      <button data-f="csv" class="on">CSV</button><button data-f="txt">TXT</button><button data-f="md">Markdown</button>
+    </div>
+    <span class="spacer"></span>
+    <button class="btn primary" id="copy" disabled>Copy</button>
+    <button class="btn" id="dl" disabled>Download</button>
+    <button class="btn" id="xlsx" disabled>Excel</button>
+    <button class="btn" id="clear" disabled>Clear</button>
+  </div>
+  <div id="stats"></div>
+  <div id="warn"></div>
+  <textarea id="out" spellcheck="false" placeholder="Output shows here. You can edit it before copying."></textarea>
+  <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes Hermes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON.</p>
+  <p class="note">Works on digital PDFs (text you can select). Scanned PDFs need OCR, which this version doesn't do yet.</p>
+</main>
+<script>
+// ===== converter core: PDF text items -> clean structured doc =====
+// No DOM here, so it runs in the browser and in Node for testing.
+
+const COLS = [
+  ["unit_price", /price|harga|rate/i],
+  ["amount", /amount|amt|total|jumlah/i],
+  ["qty", /^qty|quantity|kuantiti|^qty\b/i],
+  ["code", /code|sku|part\s*no|kod|item\s*no/i],
+  ["uom", /^uom$|^unit$|^u\/m$|unit of/i],
+  ["no", /^(no\.?|#|bil|s\/?n|item)$/i],
+  ["description", /desc|particular|perkara|product|item|butiran/i],
+];
+const STOP = /^(sub\s*-?\s*total|grand\s*total|total|jumlah|tax|sst|gst|discount|rounding|nett?)\b/i;
+const JUNK = /^page\s*\d+(\s*(of|\/)\s*\d+)?$|^(terms|conditions|bank|account\s*no|e\.?\s*&\s*o\.?\s*e|this is a computer|computer generated|authori[sz]ed|signature|received by|thank you)/i;
+
+// 1. group raw text items into lines, and each line into chunks (cells)
+function toLines(items) {
+  const its = items.filter(i => i.str.trim()).sort((a, b) => b.y - a.y || a.x - b.x);
+  const lines = [];
+  for (const it of its) {
+    const l = lines.find(l => Math.abs(l.y - it.y) < Math.max(2.5, it.h * 0.4));
+    l ? l.items.push(it) : lines.push({ y: it.y, items: [it] });
+  }
+  for (const l of lines) {
+    l.items.sort((a, b) => a.x - b.x);
+    const chunks = [];
+    for (const it of l.items) {
+      const last = chunks[chunks.length - 1];
+      const gap = last ? it.x - last.x1 : 1e9;
+      if (last && gap < Math.max(it.h, 6) * 0.9) {
+        last.text += (gap > it.h * 0.15 ? " " : "") + it.str.trim();
+        last.x1 = Math.max(last.x1, it.x + it.w);
+      } else chunks.push({ text: it.str.trim(), x0: it.x, x1: it.x + it.w, h: it.h });
+    }
+    l.chunks = chunks.filter(c => c.text);
+    l.text = l.chunks.map(c => c.text).join("  ");
+  }
+  return lines.sort((a, b) => b.y - a.y);
+}
+
+// 2. find the table header row
+function detectHeader(line) {
+  const cols = [];
+  for (const c of line.chunks) {
+    const hit = COLS.find(([, re]) => re.test(c.text.trim()));
+    if (hit && !cols.some(x => x.name === hit[0])) cols.push({ name: hit[0], x0: c.x0, x1: c.x1, c: (c.x0 + c.x1) / 2 });
+  }
+  const names = cols.map(c => c.name);
+  const ok = cols.length >= 3 && (names.includes("qty") || names.includes("amount")) &&
+    (names.includes("description") || names.includes("code"));
+  return ok ? cols.sort((a, b) => a.x0 - b.x0) : null;
+}
+
+function colFor(chunk, cols) {
+  const mid = (chunk.x0 + chunk.x1) / 2;
+  // overlap with header span wins; else nearest header centre
+  let best = null, bestOv = 0;
+  for (const c of cols) {
+    const ov = Math.min(chunk.x1, c.x1 + 4) - Math.max(chunk.x0, c.x0 - 4);
+    if (ov > bestOv) { bestOv = ov; best = c; }
+  }
+  if (best) return best.name;
+  return cols.reduce((a, b) => (Math.abs(b.c - mid) < Math.abs(a.c - mid) ? b : a)).name;
+}
+
+// 3. cleaning helpers
+const num = s => {
+  if (s == null) return "";
+  let t = String(s).replace(/RM|MYR|\s/gi, "").replace(/,/g, "");
+  const neg = /^\(.*\)$/.test(t); t = t.replace(/[()]/g, "");
+  if (!/^-?\d+(\.\d+)?$/.test(t)) return String(s).trim();
+  return (neg ? "-" : "") + t;
+};
+const isNum = s => /^-?\d+(\.\d+)?$/.test(num(s));
+const MON = { jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
+function date(s) {
+  if (!s) return "";
+  let m = s.match(/(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})/);
+  if (m) { let y = +m[3]; if (y < 100) y += 2000; return `${y}-${String(m[2]).padStart(2,"0")}-${String(m[1]).padStart(2,"0")}`; }
+  m = s.match(/(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2,"0")}-${m[3].padStart(2,"0")}`;
+  m = s.match(/(\d{1,2})[\s\-]*([A-Za-z]{3})[A-Za-z]*[\s\-,]*(\d{4})/);
+  if (m && MON[m[2].toLowerCase()]) return `${m[3]}-${String(MON[m[2].toLowerCase()]).padStart(2,"0")}-${m[1].padStart(2,"0")}`;
+  return s.trim();
+}
+
+// 4. header fields (invoice no, date, ...)
+const FIELDS = [
+  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
+  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
+  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
+  ["date", /\bdate\s*[:\-]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
+  ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
+];
+
+// main: pages = [{items:[{str,x,y,w,h}]}]
+function convert(pages, fileName = "") {
+  const doc = { file: fileName, fields: {}, items: [], totals: [], text: [], warnings: [] };
+  // supplier = biggest text on page 1
+  const p1 = (pages[0]?.items || []).filter(i => i.str.trim());
+  if (p1.length) {
+    const maxH = Math.max(...p1.map(i => i.h));
+    const top = toLines(p1.filter(i => i.h >= maxH - 0.5))[0];
+    if (top && !/invoice|delivery order|quotation|receipt/i.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
+  }
+  if (pages.every(p => !p.items.some(i => i.str.trim())))
+    doc.warnings.push("No text found. This PDF looks scanned; OCR is needed.");
+
+  let cols = null, seen = new Map();
+  pages.forEach((page, pi) => {
+    const lines = toLines(page.items);
+    let inTable = false, ended = false;
+    for (const l of lines) {
+      if (JUNK.test(l.text.trim())) continue;
+      const hdr = detectHeader(l);
+      if (hdr) { cols = hdr; inTable = true; ended = false; continue; }
+      // a table that carries onto a new page without a repeated header
+      if (!inTable && !ended && cols && pi > 0 && doc.items.length && !lines.some(detectHeader) && l === lines[0]) inTable = true;
+
+      if (inTable) {
+        const first = l.chunks.find(c => !isNum(c.text));
+        if (first && STOP.test(first.text)) { inTable = false; ended = true; }
+        else {
+          const row = {};
+          for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; }
+          const isItem = (row.qty && isNum(row.qty)) || (row.amount && isNum(row.amount));
+          if (isItem) { doc.items.push(row); continue; }
+          const prev = doc.items[doc.items.length - 1];
+          const only = Object.keys(row);
+          if (prev && only.every(k => ["description", "code", "no"].includes(k))) {
+            prev.description = [prev.description, row.description || row.code || row.no].filter(Boolean).join(" ");
+            continue;
+          }
+          continue; // stray line inside table
+        }
+      }
+      // outside the table: totals, header fields, or plain text
+      const lastNum = [...l.chunks].reverse().find(c => isNum(c.text));
+      const label = l.chunks.find(c => !isNum(c.text));
+      if (lastNum && label && STOP.test(label.text) && doc.items.length) {
+        doc.totals.push([label.text.replace(/[:\s]+$/, "").toLowerCase().replace(/\s+/g, "_").replace(/[^\w%]/g, ""), num(lastNum.text)]);
+        continue;
+      }
+      for (const [k, re] of FIELDS) {
+        const m = l.text.match(re);
+        if (m && !doc.fields[k]) doc.fields[k] = k === "date" ? date(m[1]) : m[1].trim();
+      }
+      // repeated lines (letterhead on every page) only kept once
+      const key = l.text.trim();
+      if (!seen.has(key)) { seen.set(key, 1); doc.text.push(l.chunks.map(c => c.text).join(" | ")); }
+    }
+  });
+
+  // clean item values
+  const used = new Set();
+  doc.items = doc.items.map(r => {
+    const o = {};
+    for (const [k, v] of Object.entries(r)) {
+      o[k] = ["qty", "unit_price", "amount"].includes(k) ? num(v) : v.replace(/\s+/g, " ").trim();
+      used.add(k);
+    }
+    return o;
+  });
+  const order = ["no", "code", "description", "qty", "uom", "unit_price", "amount"];
+  doc.columns = order.filter(c => used.has(c) && c !== "no");
+
+  // checks
+  for (const r of doc.items) {
+    if (isNum(r.qty) && isNum(r.unit_price) && isNum(r.amount) &&
+        Math.abs(r.qty * r.unit_price - r.amount) > 0.02)
+      doc.warnings.push(`Row "${(r.description || r.code || "").slice(0, 30)}": qty × price = ${(r.qty * r.unit_price).toFixed(2)}, but amount = ${r.amount}`);
+  }
+  const sub = doc.totals.find(([k]) => /sub/.test(k));
+  if (sub && doc.items.every(r => isNum(r.amount))) {
+    const s = doc.items.reduce((a, r) => a + +r.amount, 0);
+    if (Math.abs(s - sub[1]) > 0.05) doc.warnings.push(`Items add up to ${s.toFixed(2)}, but subtotal says ${sub[1]}. Some rows may be missing.`);
+  }
+  if (!doc.items.length && !doc.warnings.length) doc.warnings.push("No item table found, so the output is cleaned plain text.");
+  return doc;
+}
+
+// ===== output formats =====
+const csvCell = v => { v = v == null ? "" : String(v); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+const csvRow = a => a.map(csvCell).join(",");
+
+function toCSV(docs) {
+  return docs.map(d => {
+    const out = [];
+    const f = { file: d.file, ...d.fields };
+    out.push(csvRow(Object.keys(f)), csvRow(Object.values(f)));
+    if (d.items.length) {
+      out.push("", csvRow(d.columns));
+      d.items.forEach(r => out.push(csvRow(d.columns.map(c => r[c] ?? ""))));
+      if (d.totals.length) { out.push(""); d.totals.forEach(t => out.push(csvRow(t))); }
+    } else { out.push(""); d.text.forEach(t => out.push(t)); }
+    return out.join("\n");
+  }).join("\n\n");
+}
+
+function toTXT(docs) {
+  return docs.map(d => {
+    const out = [`[${d.file}]`];
+    const f = Object.entries(d.fields).map(([k, v]) => `${k}: ${v}`).join(" | ");
+    if (f) out.push(f);
+    if (d.items.length) {
+      out.push(d.columns.join(" | "));
+      d.items.forEach(r => out.push(d.columns.map(c => r[c] ?? "").join(" | ")));
+      if (d.totals.length) out.push(d.totals.map(([k, v]) => `${k}: ${v}`).join(" | "));
+    } else out.push(...d.text);
+    return out.join("\n");
+  }).join("\n\n");
+}
+
+function toMD(docs) {
+  const esc = v => String(v ?? "").replace(/\|/g, "\\|");
+  return docs.map(d => {
+    const out = [`## ${d.fields.invoice_no || d.fields.do_no || d.file}`, ""];
+    Object.entries({ file: d.file, ...d.fields }).forEach(([k, v]) => out.push(`- **${k}:** ${v}`));
+    out.push("");
+    if (d.items.length) {
+      out.push(`| ${d.columns.join(" | ")} |`, `|${d.columns.map(() => "---").join("|")}|`);
+      d.items.forEach(r => out.push(`| ${d.columns.map(c => esc(r[c])).join(" | ")} |`));
+      if (d.totals.length) { out.push(""); d.totals.forEach(([k, v]) => out.push(`- **${k}:** ${v}`)); }
+    } else out.push(...d.text);
+    return out.join("\n");
+  }).join("\n\n---\n\n");
+}
+
+
+// ===== UI =====
+pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+const $ = id => document.getElementById(id);
+let docs = [], fmt = "csv", rawChars = 0;
+const SKILL_TOK = 5000, PER_FILE_TOK = 600;
+
+async function readPdf(file) {
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const pages = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const tc = await (await pdf.getPage(i)).getTextContent();
+    pages.push({ items: tc.items.filter(t => "str" in t).map(t => ({
+      str: t.str, x: t.transform[4], y: t.transform[5], w: t.width,
+      h: Math.hypot(t.transform[2], t.transform[3]) || t.height || 8 })) });
+  }
+  return pages;
+}
+
+async function addFiles(files) {
+  for (const f of files) {
+    if (f.type !== "application/pdf" && !/\.pdf$/i.test(f.name)) continue;
+    $("stats").textContent = `Reading ${f.name}…`;
+    try {
+      const pages = await readPdf(f);
+      const d = convert(pages, f.name);
+      rawChars += pages.reduce((a, p) => a + p.items.reduce((b, i) => b + i.str.length + 1, 0), 0);
+      docs.push(d);
+    } catch (e) {
+      docs.push({ file: f.name, fields: {}, items: [], totals: [], text: [], columns: [], warnings: ["Could not read this PDF: " + e.message] });
+    }
+  }
+  render();
+}
+
+const build = () => fmt === "csv" ? toCSV(docs) : fmt === "txt" ? toTXT(docs) : toMD(docs);
+
+function render() {
+  const has = docs.length > 0;
+  ["copy", "dl", "xlsx", "clear"].forEach(id => $(id).disabled = !has);
+  $("out").value = has ? build() : "";
+  if (!has) { $("stats").textContent = ""; $("warn").style.display = "none"; return; }
+  updateStats();
+  const w = docs.flatMap(d => d.warnings.map(m => `${d.file}: ${m}`));
+  $("warn").style.display = w.length ? "block" : "none";
+  $("warn").innerHTML = w.length ? `<b>Check these:</b><ul>${w.map(m => `<li>${m.replace(/</g, "&lt;")}</li>`).join("")}</ul>` : "";
+}
+
+// tokens ≈ characters ÷ 4 (English average; real count depends on the model's tokenizer)
+function updateStats() {
+  if (!docs.length) return;
+  const outTok = Math.round($("out").value.length / 4);
+  const rows = docs.reduce((a, d) => a + d.items.length, 0);
+  // Hermes reading the PDFs itself: skill instructions + tool calls + raw text as JSON (~20% extra for escaping/messy layout)
+  const pdfTok = SKILL_TOK + docs.length * PER_FILE_TOK + Math.round(rawChars / 4 * 1.2);
+  const pct = Math.max(0, Math.round((1 - outTok / pdfTok) * 100));
+  $("stats").innerHTML = `${docs.length} file${docs.length > 1 ? "s" : ""} · ${rows} item rows · clean output ≈ <b>${outTok.toLocaleString()} tokens</b> · Hermes reading the PDFs ≈ ${pdfTok.toLocaleString()} tokens · about <b>${pct}% less</b>`;
+}
+
+function save(blob, name) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+const baseName = () => docs.length === 1 ? docs[0].file.replace(/\.pdf$/i, "") : "converted";
+
+$("drop").onclick = () => $("file").click();
+$("file").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); addFiles([...e.dataTransfer.files]); };
+
+$("fmt").onclick = e => {
+  const b = e.target.closest("button"); if (!b) return;
+  fmt = b.dataset.f;
+  [...$("fmt").children].forEach(x => x.classList.toggle("on", x === b));
+  render();
+};
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("out").value); }
+  catch { $("out").select(); document.execCommand("copy"); }
+  $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy", 1200);
+};
+$("dl").onclick = () => {
+  const ext = { csv: "csv", txt: "txt", md: "md" }[fmt];
+  // the BOM makes Excel read Malay/Chinese characters correctly in CSV
+  save(new Blob([(fmt === "csv" ? "﻿" : "") + $("out").value], { type: "text/plain;charset=utf-8" }), `${baseName()}.${ext}`);
+};
+$("xlsx").onclick = () => {
+  const wb = XLSX.utils.book_new();
+  const fieldKeys = [...new Set(docs.flatMap(d => Object.keys(d.fields)))];
+  const totalKeys = [...new Set(docs.flatMap(d => d.totals.map(t => t[0])))];
+  const summary = [["file", ...fieldKeys, ...totalKeys], ...docs.map(d => [d.file, ...fieldKeys.map(k => d.fields[k] ?? ""),
+    ...totalKeys.map(k => { const t = d.totals.find(x => x[0] === k); return t ? +t[1] : ""; })])];
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), "Summary");
+  const cols = [...new Set(docs.flatMap(d => d.columns))];
+  const numCols = ["qty", "unit_price", "amount"];
+  const items = [["file", "doc_no", ...cols]];
+  docs.forEach(d => d.items.forEach(r => items.push([d.file, d.fields.invoice_no || d.fields.do_no || "",
+    ...cols.map(c => numCols.includes(c) && r[c] !== "" && !isNaN(r[c]) ? +r[c] : (r[c] ?? ""))])));
+  const ws = XLSX.utils.aoa_to_sheet(items);
+  ws["!cols"] = items[0].map(h => ({ wch: h === "description" ? 45 : 14 }));
+  XLSX.utils.book_append_sheet(wb, ws, "Items");
+  XLSX.writeFile(wb, `${baseName()}.xlsx`);
+};
+$("clear").onclick = () => { docs = []; rawChars = 0; render(); };
+$("out").oninput = updateStats;
+</script>
+</body>
+</html>
