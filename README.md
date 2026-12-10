@@ -1,6 +1,6 @@
 # PDF to Clean Text
 
-Turns invoice and delivery-order PDFs into tidy CSV / TXT / Markdown / Excel.
+Turns invoice and delivery-order PDFs into tidy CSV / TXT / Markdown / Excel, or plain text that keeps the page layout.
 
 - Single static page (`index.html`), no server, no database.
 - PDFs are processed in your browser; nothing is uploaded.

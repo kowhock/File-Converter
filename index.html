@@ -42,14 +42,14 @@
 <body>
 <main>
   <div class="brand"><img src="kh-logo.png" alt="Kow Hock"><h1>PDF / image to clean text</h1></div>
-  <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown for Hermes, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
+  <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown / page layout for Hermes, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
 
   <div id="drop"><b>Drop PDFs or images here</b> or click to choose<br><span class="note">You can add several at once</span></div>
   <input id="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden>
 
   <div class="bar">
     <div class="seg" id="fmt">
-      <button data-f="csv" class="on">CSV</button><button data-f="txt">TXT</button><button data-f="md">Markdown</button>
+      <button data-f="csv" class="on">CSV</button><button data-f="txt">TXT</button><button data-f="md">Markdown</button><button data-f="layout">Layout</button>
     </div>
     <span class="spacer"></span>
     <button class="btn primary" id="copy" disabled>Copy</button>
@@ -61,6 +61,7 @@
   <div id="warn"></div>
   <textarea id="out" spellcheck="false" placeholder="Output shows here. You can edit it before copying."></textarea>
   <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes Hermes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON. For images and scanned pages it assumes about 1,600 tokens per image for Hermes to view it.</p>
+  <p class="note"><b>Layout</b> keeps all the text in about the same position as on the page, using spaces. Logos, lines, QR codes and fonts are left out.</p>
   <p class="note">Digital PDFs (text you can select) are read exactly. Images and scanned PDFs are read with OCR (English text recognition, done in your browser), so check the numbers against the original. The first image takes a little longer because the OCR engine downloads once.</p>
 </main>
 <script>
@@ -77,6 +78,9 @@ const COLS = [
   ["description", /desc|particular|perkara|product|item|butiran/i],
 ];
 const STOP = /^(sub\s*-?\s*total|grand\s*total|total|jumlah|tax|sst|gst|discount|rounding|nett?)\b/i;
+const SUM = /^(sub\s*-?\s*total|grand\s*total|total)\b/i;
+const TITLE = /invoice|delivery order|quotation|receipt/i;
+const COMPANY = /\b(sdn\.?\s*bhd|berhad|bhd|plt|enterprise|trading|pte\.?\s*ltd|ltd)\b/i;
 const JUNK = /^page\s*\d+(\s*(of|\/)\s*\d+)?$|^(terms|conditions|bank|account\s*no|e\.?\s*&\s*o\.?\s*e|this is a computer|computer generated|authori[sz]ed|signature|received by|thank you)/i;
 
 // 1. group raw text items into lines, and each line into chunks (cells)
@@ -117,6 +121,28 @@ function detectHeader(line) {
   return ok ? cols.sort((a, b) => a.x0 - b.x0) : null;
 }
 
+// a line that is clearly an item, even if its description starts with "Total", "Tax" or "Discount".
+// a quantity alone is not enough: totals lines often add up the quantity too
+function isItemLine(line, cols) {
+  if (!cols) return false;
+  const has = (k, ok) => line.chunks.some(c => ok(c.text) && colFor(c, cols) === k);
+  const qty = has("qty", isNum), amount = has("amount", isNum);
+  const first = line.chunks[0];
+  const numbered = /^\d{1,3}[.)]?$/.test(first.text) && colFor(first, cols) === "no";
+  return (numbered && (qty || amount)) || (qty && has("unit_price", isNum)) ||
+    (qty && has("code", t => /\d/.test(t) && !STOP.test(t)));
+}
+
+// the label of a totals line. "Sub Total" can share its line with other text (amount in words),
+// so also look past the first text, unless the line has a quantity (then it is an item)
+function totalLabel(line, cols) {
+  if (isItemLine(line, cols)) return null;
+  const labels = line.chunks.filter(c => !isNum(c.text));
+  if (labels[0] && STOP.test(labels[0].text)) return labels[0];
+  if (cols && line.chunks.some(c => isNum(c.text) && colFor(c, cols) === "qty")) return null;
+  return labels.slice(1).find(c => SUM.test(c.text) && line.chunks.some(n => isNum(n.text) && n.x0 > c.x0)) || null;
+}
+
 function colFor(chunk, cols) {
   const mid = (chunk.x0 + chunk.x1) / 2;
   // overlap with header span wins; else nearest header centre
@@ -152,9 +178,9 @@ function date(s) {
 
 // 4. header fields (invoice no, date, ...)
 const FIELDS = [
-  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
-  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
-  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z0-9][\w\-\/]*)/i],
+  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
+  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
+  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
   ["date", /\bdate\s*[:\-]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
   ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
 ];
@@ -162,12 +188,29 @@ const FIELDS = [
 // main: pages = [{items:[{str,x,y,w,h}]}]
 function convert(pages, fileName = "") {
   const doc = { file: fileName, fields: {}, items: [], totals: [], text: [], warnings: [] };
-  // supplier = biggest text on page 1
+  doc.layout = pages.map(p => pageLayout(p.items));
+  let unlabelledCustomer = "";
   const p1 = (pages[0]?.items || []).filter(i => i.str.trim());
   if (p1.length) {
+    const lines = toLines(p1);
+    const tableAt = lines.findIndex(detectHeader);
+    const head = tableAt < 0 ? lines : lines.slice(0, tableAt);
+    // supplier = biggest text on page 1; if that is the document title, the first company name above it
     const maxH = Math.max(...p1.map(i => i.h));
     const top = toLines(p1.filter(i => i.h >= maxH - 0.5))[0];
-    if (top && !/invoice|delivery order|quotation|receipt/i.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
+    const clean = t => t.replace(/\s*[\[(].*$/, "").replace(/\s{2,}/g, " ").trim(); // drop "[registration no]"
+    const titleAt = head.findIndex(l => l.chunks.some(c => TITLE.test(c.text)));
+    if (top && !TITLE.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
+    else {
+      const c = head.slice(0, Math.max(0, titleAt)).flatMap(l => l.chunks).find(c => COMPANY.test(c.text));
+      if (c) doc.fields.supplier = clean(c.text);
+    }
+    // customer with no "Bill To" label = first company name between the title and the table
+    if (titleAt >= 0 && tableAt >= 0 && doc.fields.supplier) {
+      const c = head.slice(titleAt + 1).flatMap(l => l.chunks)
+        .find(c => COMPANY.test(c.text) && !c.text.includes(":") && clean(c.text) !== clean(doc.fields.supplier));
+      if (c) unlabelledCustomer = clean(c.text);
+    }
   }
   if (pages.every(p => !p.items.some(i => i.str.trim())))
     doc.warnings.push("No text found, even with OCR. The image may be too blurry, small or rotated.");
@@ -183,9 +226,12 @@ function convert(pages, fileName = "") {
       // a table that carries onto a new page without a repeated header
       if (!inTable && !ended && cols && pi > 0 && doc.items.length && !lines.some(detectHeader) && l === lines[0]) inTable = true;
 
+      // text inside a description can look like a total; a numbered item after it means the table goes on
+      if (ended && /^\d{1,3}[.)]?$/.test(l.chunks[0].text) && isItemLine(l, cols) &&
+          ["qty", "amount"].every(k => l.chunks.some(c => isNum(c.text) && colFor(c, cols) === k))) { inTable = true; ended = false; }
+
       if (inTable) {
-        const first = l.chunks.find(c => !isNum(c.text));
-        if (first && STOP.test(first.text)) { inTable = false; ended = true; }
+        if (totalLabel(l, cols)) { inTable = false; ended = true; }
         else {
           const row = {};
           for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; }
@@ -202,8 +248,8 @@ function convert(pages, fileName = "") {
       }
       // outside the table: totals, header fields, or plain text
       const lastNum = [...l.chunks].reverse().find(c => isNum(c.text));
-      const label = l.chunks.find(c => !isNum(c.text));
-      if (lastNum && label && STOP.test(label.text) && doc.items.length) {
+      const label = totalLabel(l, cols);
+      if (lastNum && label && doc.items.length) {
         doc.totals.push([label.text.replace(/[:\s]+$/, "").toLowerCase().replace(/\s+/g, "_").replace(/[^\w%]/g, ""), num(lastNum.text)]);
         continue;
       }
@@ -216,6 +262,10 @@ function convert(pages, fileName = "") {
       if (!seen.has(key)) { seen.set(key, 1); doc.text.push(l.chunks.map(c => c.text).join(" | ")); }
     }
   });
+
+  // a labelled customer always wins over the guess
+  const guessed = !doc.fields.bill_to && !!unlabelledCustomer;
+  if (guessed) doc.fields.bill_to = unlabelledCustomer;
 
   // clean item values
   const used = new Set();
@@ -242,10 +292,71 @@ function convert(pages, fileName = "") {
     if (Math.abs(s - sub[1]) > 0.05) doc.warnings.push(`Items add up to ${s.toFixed(2)}, but subtotal says ${sub[1]}. Some rows may be missing.`);
   }
   if (!doc.items.length && !doc.warnings.length) doc.warnings.push("No item table found, so the output is cleaned plain text.");
+  if (p1.length) {
+    const f = doc.fields, no = f.invoice_no || f.do_no;
+    const missing = [["invoice or DO number", no], ["supplier", f.supplier], ["customer", f.bill_to], ["date", f.date]].filter(x => !x[1]).map(x => x[0]);
+    if (missing.length) doc.warnings.push(`Not found: ${missing.join(", ")}.`);
+    if (no && !/\d/.test(no)) doc.warnings.push(`The document number "${no}" has no digits, so it may be wrong.`);
+    if (guessed) doc.warnings.push(`Customer name was guessed (no "Bill To" label): ${f.bill_to}`);
+  }
   return doc;
 }
 
+// same document number from the same supplier (or supplier unknown) added more than once
+function findDuplicates(docs) {
+  const norm = t => (t || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const id = d => d.fields.invoice_no ? ["invoice", d.fields.invoice_no] : ["DO", d.fields.do_no || ""];
+  const out = [];
+  docs.forEach((d, i) => {
+    const [type, no] = id(d), sup = norm(d.fields.supplier);
+    if (!/\d/.test(no)) return;
+    const same = docs.slice(0, i).find(e => {
+      const [t, n] = id(e), s = norm(e.fields.supplier);
+      return t === type && norm(n) === norm(no) && (!s || !sup || s === sup);
+    });
+    if (same) out.push(`${d.file}: Possible duplicate. ${type} ${no} was already added from ${same.file}.`);
+  });
+  return out;
+}
+
 // ===== output formats =====
+// one page as plain text, with every piece of text in about the same place as on the page
+function pageLayout(items) {
+  const lines = toLines(items);
+  if (!lines.length) return "";
+  const mid = a => a.sort((x, y) => x - y)[Math.floor(a.length / 2)];
+  const chunks = lines.flatMap(l => l.chunks);
+  const left = Math.min(...chunks.map(c => c.x0));
+  const cw = mid(chunks.map(c => (c.x1 - c.x0) / c.text.length).filter(w => w > 0)) || 5; // width of one character
+  let rows = lines.map(l => {
+    let row = "";
+    for (const c of l.chunks) {
+      // numbers line up on their right edge, other text on its left edge
+      const at = Math.round(((isNum(c.text) ? c.x1 : c.x0) - left) / cw) - (isNum(c.text) ? c.text.length : 0);
+      row = row.padEnd(Math.max(at, row ? row.length + 2 : 0)) + c.text;
+    }
+    return row;
+  });
+  // fewer tokens: where every row is blank, keep a gap of 2 characters at most
+  const width = Math.max(...rows.map(x => x.length));
+  const keep = [];
+  for (let i = 0, blank = 0; i < width; i++) {
+    blank = rows.every(x => (x[i] || " ") === " ") ? blank + 1 : 0;
+    if (blank <= 2) keep.push(i);
+  }
+  rows = rows.map(x => keep.map(i => x[i] || " ").join("").trimEnd());
+  // a big vertical gap becomes one blank line
+  const out = [];
+  lines.forEach((l, i) => {
+    const h = Math.max(...l.items.map(t => t.h));
+    if (i && lines[i - 1].y - l.y > h * 2.2) out.push("");
+    out.push(rows[i]);
+  });
+  return out.join("\n");
+}
+
+const toLayout = docs => docs.map(d => [`[${d.file}]`, ...(d.layout || []).filter(Boolean)].join("\n\n")).join("\n\n");
+
 const csvCell = v => { v = v == null ? "" : String(v); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
 const csvRow = a => a.map(csvCell).join(",");
 
@@ -394,7 +505,7 @@ async function addFiles(files) {
   render();
 }
 
-const build = () => fmt === "csv" ? toCSV(docs) : fmt === "txt" ? toTXT(docs) : toMD(docs);
+const build = () => fmt === "csv" ? toCSV(docs) : fmt === "txt" ? toTXT(docs) : fmt === "layout" ? toLayout(docs) : toMD(docs);
 
 function render() {
   const has = docs.length > 0;
@@ -402,7 +513,7 @@ function render() {
   $("out").value = has ? build() : "";
   if (!has) { $("stats").textContent = ""; $("warn").style.display = "none"; return; }
   updateStats();
-  const w = docs.flatMap(d => d.warnings.map(m => `${d.file}: ${m}`));
+  const w = [...findDuplicates(docs), ...docs.flatMap(d => d.warnings.map(m => `${d.file}: ${m}`))];
   $("warn").style.display = w.length ? "block" : "none";
   $("warn").innerHTML = w.length ? `<b>Check these:</b><ul>${w.map(m => `<li>${m.replace(/</g, "&lt;")}</li>`).join("")}</ul>` : "";
 }
@@ -443,7 +554,7 @@ $("copy").onclick = async () => {
   $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy", 1200);
 };
 $("dl").onclick = () => {
-  const ext = { csv: "csv", txt: "txt", md: "md" }[fmt];
+  const ext = { csv: "csv", txt: "txt", md: "md", layout: "layout.txt" }[fmt];
   // the BOM makes Excel read Malay/Chinese characters correctly in CSV
   save(new Blob([(fmt === "csv" ? "﻿" : "") + $("out").value], { type: "text/plain;charset=utf-8" }), `${baseName()}.${ext}`);
 };
