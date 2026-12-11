@@ -37,15 +37,30 @@
   .opts { display:flex; flex-wrap:wrap; gap:8px 24px; font-size:13px; color:var(--muted); margin-bottom:10px; }
   .opts input[type=number] { width:110px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); font:inherit; }
   .note { color:var(--muted); font-size:12px; margin-top:10px; }
+  .scanrow { display:flex; justify-content:center; margin-top:12px; }
+  #camBox { position:fixed; inset:0; background:rgba(0,0,0,.92); z-index:10; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:16px; }
+  #camBox[hidden] { display:none; }
+  #camView { position:relative; max-width:100%; max-height:calc(100vh - 110px); }
+  #camView video { display:block; max-width:100%; max-height:calc(100vh - 110px); border-radius:8px; }
+  #camFrame { position:absolute; border:3px solid var(--accent); border-radius:6px; box-shadow:0 0 0 9999px rgba(0,0,0,.45); pointer-events:none; }
+  #camFlash { position:absolute; inset:0; background:#fff; opacity:0; transition:opacity .25s; pointer-events:none; border-radius:8px; }
+  #camBox .row { display:flex; gap:10px; align-items:center; color:#fff; font-size:14px; }
 </style>
 </head>
 <body>
 <main>
   <div class="brand"><img src="kh-logo.png" alt="Kow Hock"><h1>PDF / image to clean text</h1></div>
-  <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown / page layout for Hermes, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
+  <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown / page layout, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
 
   <div id="drop"><b>Drop PDFs or images here</b> or click to choose<br><span class="note">You can add several at once</span></div>
+  <div class="scanrow"><button class="btn primary" id="scan">Scan with camera</button></div>
   <input id="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden>
+  <input id="cam" type="file" accept="image/*" capture="environment" hidden>
+  <div id="camBox" hidden>
+    <div id="camView"><video id="camVideo" autoplay playsinline muted></video><div id="camFrame"></div><div id="camFlash"></div></div>
+    <div class="row"><span>Fit the page inside the yellow frame, flat and well lit.</span></div>
+    <div class="row"><button class="btn primary" id="camShot">Capture page</button><button class="btn" id="camDone">Done</button><span id="camCount"></span></div>
+  </div>
 
   <div class="bar">
     <div class="seg" id="fmt">
@@ -60,7 +75,7 @@
   <div id="stats"></div>
   <div id="warn"></div>
   <textarea id="out" spellcheck="false" placeholder="Output shows here. You can edit it before copying."></textarea>
-  <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes Hermes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON. For images and scanned pages it assumes about 1,600 tokens per image for Hermes to view it.</p>
+  <p class="note">Token numbers are rough estimates (characters ÷ 4). The PDF estimate assumes uses its PDF skill: about 5,000 tokens to load the skill instructions (once per session), about 600 per file for tool calls, plus the raw page text returned as JSON. For images and scanned pages it assumes about 1,600 tokens per image to view it.</p>
   <p class="note"><b>Layout</b> keeps all the text in about the same position as on the page, using spaces. Logos, lines, QR codes and fonts are left out.</p>
   <p class="note">Digital PDFs (text you can select) are read exactly. Images and scanned PDFs are read with OCR (English text recognition, done in your browser), so check the numbers against the original. The first image takes a little longer because the OCR engine downloads once.</p>
 </main>
@@ -81,13 +96,15 @@ const STOP = /^(sub\s*-?\s*total|grand\s*total|total|jumlah|tax|sst|gst|discount
 const SUM = /^(sub\s*-?\s*total|grand\s*total|total)\b/i;
 const TITLE = /invoice|delivery order|quotation|receipt/i;
 const COMPANY = /\b(sdn\.?\s*bhd|berhad|bhd|plt|enterprise|trading|pte\.?\s*ltd|ltd)\b/i;
-const JUNK = /^page\s*\d+(\s*(of|\/)\s*\d+)?$|^(terms|conditions|bank|account\s*no|e\.?\s*&\s*o\.?\s*e|this is a computer|computer generated|authori[sz]ed|signature|received by|thank you)/i;
+const LOW_CONF = 70; // OCR values less sure than this (%) are flagged for checking
+const OWN = /kow\s*hock/i; // our own company: the customer on every document, never the supplier
+const JUNK =/^page\s*\d+(\s*(of|\/)\s*\d+)?$|^(terms|conditions|bank|account\s*no|e\.?\s*&\s*o\.?\s*e|this is a computer|computer generated|authori[sz]ed|signature|received by|thank you)/i;
 
 // 1. group raw text items into lines, and each line into chunks (cells)
 function toLines(items) {
   const its = items.filter(i => i.str.trim()).sort((a, b) => b.y - a.y || a.x - b.x);
-  const lines = [];
-  for (const it of its) {
+  const lines = its.some(i => i.ln != null) ? ocrRows(its) : [];
+  if (!lines.length) for (const it of its) {
     const l = lines.find(l => Math.abs(l.y - it.y) < Math.max(2.5, it.h * 0.4));
     l ? l.items.push(it) : lines.push({ y: it.y, items: [it] });
   }
@@ -100,12 +117,45 @@ function toLines(items) {
       if (last && gap < Math.max(it.h, 6) * 0.9) {
         last.text += (gap > it.h * 0.15 ? " " : "") + it.str.trim();
         last.x1 = Math.max(last.x1, it.x + it.w);
-      } else chunks.push({ text: it.str.trim(), x0: it.x, x1: it.x + it.w, h: it.h });
+        if (it.conf != null) last.conf = Math.min(last.conf ?? 100, it.conf);
+      } else chunks.push({ text: it.str.trim(), x0: it.x, x1: it.x + it.w, h: it.h, conf: it.conf });
     }
     l.chunks = chunks.filter(c => c.text);
     l.text = l.chunks.map(c => c.text).join("  ");
   }
   return lines.sort((a, b) => b.y - a.y);
+}
+
+// OCR words -> rows. A photographed page is often curved, so one level for a whole row does not work:
+// the left end of a line can sit half a line lower than its right end. Words Tesseract read as one
+// piece (same ln) stay together, and a piece joins the row whose nearest piece beside it is at
+// the same height there, so a row can bend gradually across the page.
+function ocrRows(its) {
+  const by = new Map();
+  for (const it of its) { if (!by.has(it.ln)) by.set(it.ln, []); by.get(it.ln).push(it); }
+  const pieces = [...by.values()].map(a => {
+    a.sort((p, q) => p.x - q.x);
+    const hs = a.map(i => i.h).sort((p, q) => p - q);
+    return { items: a, x0: a[0].x, x1: Math.max(...a.map(i => i.x + i.w)), yL: a[0].y, yR: a[a.length - 1].y, h: hs[hs.length >> 1] };
+  }).sort((a, b) => a.x0 - b.x0);
+  const rows = [];
+  for (const p of pieces) {
+    let best = null, bestD = Infinity;
+    for (const r of rows) {
+      // pieces of one row do not overlap side by side
+      if (r.pieces.some(q => Math.min(q.x1, p.x1) - Math.max(q.x0, p.x0) > 0.3 * Math.min(q.x1 - q.x0, p.x1 - p.x0))) continue;
+      // nearest piece of this row, and the height of both where they face each other
+      let near = null, gap = Infinity;
+      for (const q of r.pieces) { const g = q.x1 <= p.x0 ? p.x0 - q.x1 : q.x0 >= p.x1 ? q.x0 - p.x1 : 0; if (g < gap) { gap = g; near = q; } }
+      const d = near.x1 <= p.x0 ? Math.abs(near.yR - p.yL) : near.x0 >= p.x1 ? Math.abs(near.yL - p.yR) : Math.abs((near.yL + near.yR) / 2 - (p.yL + p.yR) / 2);
+      if (d < 0.5 * Math.min(near.h, p.h) && d < bestD) { bestD = d; best = r; }
+    }
+    best ? best.pieces.push(p) : rows.push({ pieces: [p] });
+  }
+  return rows.map(r => {
+    const items = r.pieces.flatMap(p => p.items), ys = items.map(i => i.y).sort((a, b) => a - b);
+    return { y: ys[ys.length >> 1], items };
+  });
 }
 
 // 2. find the table header row
@@ -155,6 +205,15 @@ function colFor(chunk, cols) {
   return cols.reduce((a, b) => (Math.abs(b.c - mid) < Math.abs(a.c - mid) ? b : a)).name;
 }
 
+// a company name as printed: up to its "Sdn Bhd" (dropping the registration number after it), without
+// stray marks OCR reads in front, and with common OCR slips in "SDN BHD" fixed
+function coName(t) {
+  // "Ed> FUTT ..." -> "FUTT ..." (a logo read as text)
+  t = t.replace(/^(?:[^\p{L}\p{N}(]+|\S*[^\p{L}\p{N}\s&.,'()\-]\S*\s+)+/u, "").replace(/\bS[O0D]N\.?\s*B[HN]D\b/i, "SDN BHD").replace(/\s{2,}/g, " ");
+  const m = t.match(/^(.*?\b(?:sdn\.?\s*bhd|berhad|bhd|plt|enterprise|trading|pte\.?\s*ltd|ltd)\b\.?)/i);
+  return (m ? m[1] : t).trim();
+}
+
 // 3. cleaning helpers
 const num = s => {
   if (s == null) return "";
@@ -178,16 +237,21 @@ function date(s) {
 
 // 4. header fields (invoice no, date, ...)
 const FIELDS = [
-  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order)\s*(?:no|number|#)\.?\s*[:\-]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
+  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
+  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
+  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
   ["date", /\bdate\s*[:\-]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
+  ["terms", /\bterms?\s*[^\w\s]?\s*(\d+\s*days?|c\.?o\.?d\.?|cash)/i],
   ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
 ];
 
 // main: pages = [{items:[{str,x,y,w,h}]}]
 function convert(pages, fileName = "") {
   const doc = { file: fileName, fields: {}, items: [], totals: [], text: [], warnings: [] };
+  // OCR only: how sure the OCR was (0-100) of each value taken out: fieldConf[key], itemConf[row][column]
+  doc.fieldConf = {}; doc.itemConf = [];
+  const lo = (...cs) => { const v = cs.filter(c => c != null); return v.length ? Math.min(...v) : undefined; };
+  let unlabelledConf;
   doc.layout = pages.map(p => pageLayout(p.items));
   let unlabelledCustomer = "";
   const p1 = (pages[0]?.items || []).filter(i => i.str.trim());
@@ -200,9 +264,13 @@ function convert(pages, fileName = "") {
     const top = toLines(p1.filter(i => i.h >= maxH - 0.5))[0];
     const clean = t => t.replace(/\s*[\[(].*$/, "").replace(/\s{2,}/g, " ").trim(); // drop "[registration no]"
     const titleAt = head.findIndex(l => l.chunks.some(c => TITLE.test(c.text)));
-    if (top && !TITLE.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
+    // OCR noise (a stamp, a logo) can be the "biggest text": it needs a real word, and is never Kow Hock (always the customer)
+    // on OCR pages letter sizes are guesses, so the company name (Sdn Bhd, Enterprise, ...) above the title is used first
+    const ocrCo = pages[0].ocr && head.slice(0, titleAt < 0 ? head.length : titleAt).flatMap(l => l.chunks).find(c => COMPANY.test(c.text) && !OWN.test(c.text));
+    if (ocrCo) { doc.fields.supplier = coName(ocrCo.text); doc.fieldConf.supplier = ocrCo.conf; }
+    else if (top && !TITLE.test(top.text) && /[A-Za-z]{4}/.test(top.text) && !OWN.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
     else {
-      const c = head.slice(0, Math.max(0, titleAt)).flatMap(l => l.chunks).find(c => COMPANY.test(c.text));
+      const c = head.slice(0, titleAt < 0 ? head.length : titleAt).flatMap(l => l.chunks).find(c => COMPANY.test(c.text) && !OWN.test(c.text));
       if (c) doc.fields.supplier = clean(c.text);
     }
     // customer with no "Bill To" label = first company name between the title and the table
@@ -211,11 +279,19 @@ function convert(pages, fileName = "") {
         .find(c => COMPANY.test(c.text) && !c.text.includes(":") && clean(c.text) !== clean(doc.fields.supplier));
       if (c) unlabelledCustomer = clean(c.text);
     }
+    // still none: our own name (Kow Hock) on the page is the customer, with the next line if it ends the name
+    const own = !unlabelledCustomer && head.findIndex(l => l.chunks.some(c => OWN.test(c.text)));
+    if (own >= 0 && own !== false) {
+      const first = head[own].chunks.find(c => OWN.test(c.text)), next = head[own + 1]?.chunks[0];
+      const two = next && COMPANY.test(next.text) && !next.text.includes(":") && Math.abs(next.x0 - first.x0) < first.h * 2;
+      unlabelledCustomer = coName(first.text + (two && !COMPANY.test(first.text) ? " " + next.text : ""));
+      unlabelledConf = lo(first.conf, two ? next.conf : null);
+    }
   }
   if (pages.every(p => !p.items.some(i => i.str.trim())))
     doc.warnings.push("No text found, even with OCR. The image may be too blurry, small or rotated.");
 
-  let cols = null, seen = new Map();
+  let cols = null, seen = new Map(), lastY = Infinity;
   pages.forEach((page, pi) => {
     const lines = toLines(page.items);
     let inTable = false, ended = false;
@@ -231,16 +307,25 @@ function convert(pages, fileName = "") {
           ["qty", "amount"].every(k => l.chunks.some(c => isNum(c.text) && colFor(c, cols) === k))) { inTable = true; ended = false; }
 
       if (inTable) {
-        if (totalLabel(l, cols)) { inTable = false; ended = true; }
+        // running text across the table (terms and conditions under it) means the table has ended
+        const prose = l.chunks.some(c => c.text.split(/\s+/).length >= 6 && cols.filter(k => k.c > c.x0 && k.c < c.x1).length >= 3);
+        if (totalLabel(l, cols) || prose) { inTable = false; ended = true; if (prose) { const key = l.text.trim(); if (!seen.has(key)) { seen.set(key, 1); doc.text.push(l.chunks.map(c => c.text).join(" | ")); } continue; } }
         else {
-          const row = {};
-          for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; }
+          const row = {}, rc = {};
+          for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; rc[k] = lo(rc[k], c.conf); }
+          // "5 TIN" read as one piece in the quantity column: quantity 5, unit TIN
+          const qu = !row.uom && row.qty && row.qty.match(/^(\d[\d,]*(?:\.\d+)?)\s*([A-Za-z]{1,6}\.?)$/);
+          if (qu) { row.qty = qu[1]; row.uom = qu[2]; rc.uom = rc.qty; }
           const isItem = (row.qty && isNum(row.qty)) || (row.amount && isNum(row.amount));
-          if (isItem) { doc.items.push(row); continue; }
+          const lh = Math.max(...l.items.map(t => t.h));
+          if (isItem) { doc.items.push(row); doc.itemConf.push(rc); lastY = l.y; continue; }
           const prev = doc.items[doc.items.length - 1];
           const only = Object.keys(row);
-          if (prev && only.every(k => ["description", "code", "no"].includes(k))) {
+          // a second description line sits right under its item; text far below (the footer) is not part of it
+          if (prev && lastY - l.y < lh * 3 && only.every(k => ["description", "code", "no"].includes(k))) {
+            lastY = l.y;
             prev.description = [prev.description, row.description || row.code || row.no].filter(Boolean).join(" ");
+            const pc = doc.itemConf[doc.itemConf.length - 1]; pc.description = lo(pc.description, rc.description, rc.code, rc.no);
             continue;
           }
           continue; // stray line inside table
@@ -255,7 +340,12 @@ function convert(pages, fileName = "") {
       }
       for (const [k, re] of FIELDS) {
         const m = l.text.match(re);
-        if (m && !doc.fields[k]) doc.fields[k] = k === "date" ? date(m[1]) : m[1].trim();
+        if (m && !doc.fields[k]) {
+          doc.fields[k] = k === "date" ? date(m[1]) : m[1].trim();
+          // the pieces of the line that hold the value
+          const parts = m[1].split(/\s+/), hit = l.chunks.filter(c => parts.some(t => c.text.includes(t)));
+          doc.fieldConf[k] = lo(...hit.map(c => c.conf));
+        }
       }
       // repeated lines (letterhead on every page) only kept once
       const key = l.text.trim();
@@ -265,7 +355,7 @@ function convert(pages, fileName = "") {
 
   // a labelled customer always wins over the guess
   const guessed = !doc.fields.bill_to && !!unlabelledCustomer;
-  if (guessed) doc.fields.bill_to = unlabelledCustomer;
+  if (guessed) { doc.fields.bill_to = unlabelledCustomer; doc.fieldConf.bill_to = unlabelledConf; }
 
   // clean item values
   const used = new Set();
@@ -281,6 +371,18 @@ function convert(pages, fileName = "") {
   doc.columns = order.filter(c => used.has(c) && c !== "no");
 
   // checks
+  // OCR: how sure it was of the values taken out (logos, stamps and handwriting elsewhere on the page don't count)
+  const cs = [...Object.values(doc.fieldConf), ...doc.itemConf.flatMap(c => Object.values(c))].filter(c => c != null);
+  if (cs.length) {
+    doc.valueConf = Math.round(cs.reduce((a, b) => a + b, 0) / cs.length);
+    const NAMES = { do_no: "DO no", invoice_no: "invoice no", po_no: "PO no", bill_to: "customer", unit_price: "unit price" };
+    const low = [
+      ...Object.entries(doc.fieldConf).filter(([, c]) => c < LOW_CONF).map(([k, c]) => `${NAMES[k] || k} "${doc.fields[k]}" (${Math.round(c)}%)`),
+      ...doc.itemConf.flatMap((rc, i) => Object.entries(rc).filter(([k, c]) => c < LOW_CONF && k !== "no")
+        .map(([k, c]) => `row ${i + 1} ${NAMES[k] || k} "${doc.items[i][k]}" (${Math.round(c)}%)`)),
+    ];
+    if (low.length) doc.warnings.push(`OCR was less sure of these, check them: ${low.join(", ")}.`);
+  }
   for (const r of doc.items) {
     if (isNum(r.qty) && isNum(r.unit_price) && isNum(r.amount) &&
         Math.abs(r.qty * r.unit_price - r.amount) > 0.02)
@@ -318,6 +420,65 @@ function findDuplicates(docs) {
   });
   return out;
 }
+
+// ===== OCR image clean-up =====
+// px = RGBA pixels -> greyscale pixels that Tesseract reads more reliably:
+//  1. shadows and uneven light are divided out, so the paper is white everywhere
+//  2. only the green channel is used: pink row stripes and yellow highlighter are light in it,
+//     while red, blue and black text are all dark
+//  3. long straight lines (table borders, underlines) are removed: text that touches a
+//     ruled line, or whole table rows, are often skipped otherwise. Text strokes are much shorter.
+function cleanForOcr(px, w, h) {
+  const n = w * h, gray = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) gray[i] = px[j + 1];
+  // background brightness: mean of each block, blended smoothly between block centres
+  const B = Math.max(16, Math.round(w / 50)), gw = Math.ceil(w / B), gh = Math.ceil(h / B);
+  const sum = new Float64Array(gw * gh), cnt = new Uint32Array(gw * gh);
+  for (let y = 0; y < h; y++) { const r = ((y / B) | 0) * gw; for (let x = 0; x < w; x++) { const k = r + ((x / B) | 0); sum[k] += gray[y * w + x]; cnt[k]++; } }
+  const bg = new Float32Array(gw * gh);
+  for (let k = 0; k < bg.length; k++) bg[k] = Math.max(1, sum[k] / cnt[k]);
+  const ix = Array.from({ length: w }, (_, x) => { const f = Math.min(gw - 1, Math.max(0, x / B - 0.5)), a = f | 0; return [a, Math.min(gw - 1, a + 1), f - a]; });
+  const out = new Uint8ClampedArray(n);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.min(gh - 1, Math.max(0, y / B - 0.5)), y0 = (fy | 0) * gw, y1 = Math.min(gh - 1, (fy | 0) + 1) * gw, ty = fy - (fy | 0);
+    for (let x = 0; x < w; x++) {
+      const [x0, x1, tx] = ix[x], i = y * w + x;
+      const b = (bg[y0 + x0] * (1 - tx) + bg[y0 + x1] * tx) * (1 - ty) + (bg[y1 + x0] * (1 - tx) + bg[y1 + x1] * tx) * ty;
+      out[i] = gray[i] / b * 255;
+    }
+  }
+  // remove runs (even pale ones) longer than L, across and down, measured on the page before removal.
+  // Only thin runs: a filled bar (white text on a dark header row) is thick and is kept.
+  const L = Math.max(40, Math.round(w / 45)), T = Math.max(6, Math.round(w / 250)), ink = new Uint8Array(n);
+  for (let i = 0; i < n; i++) ink[i] = out[i] < 215 ? 1 : 0;
+  const thin = (at, step) => { let k = 0; for (const d of [-T, T]) for (const f of [0.2, 0.5, 0.8]) k += ink[at(f) + d * step] || 0; return k <= 2; };
+  const G = Math.max(2, Math.round(w / 800)); // photographed lines are broken: bridge gaps up to G px
+  for (let y = T; y < h - T; y++) for (let x = 0; x < w;) {
+    if (!ink[y * w + x]) { x++; continue; }
+    let e = x, gap = 0; while (e < w && gap <= G) { gap = ink[y * w + e] ? 0 : gap + 1; e++; } e -= gap;
+    if (e - x >= L && thin(f => y * w + Math.round(x + (e - x) * f), w)) for (let k = x; k < e; k++) out[y * w + k] = 255;
+    x = e;
+  }
+  for (let x = T; x < w - T; x++) for (let y = 0; y < h;) {
+    if (!ink[y * w + x]) { y++; continue; }
+    let e = y, gap = 0; while (e < h && gap <= G) { gap = ink[e * w + x] ? 0 : gap + 1; e++; } e -= gap;
+    if (e - y >= L && thin(f => Math.round(y + (e - y) * f) * w + x, 1)) for (let k = y; k < e; k++) out[k * w + x] = 255;
+    y = e;
+  }
+  return out;
+}
+
+// Tilted photo: rows slope across the page, so the words of one row (item, qty, price) can land on
+// different lines. Tesseract measures each text line's baseline; their median slope (dy/dx, y down)
+// is the page tilt, and every word is levelled by it.
+function pageSlope(lines, W) {
+  const s = (lines || []).map(l => l.baseline).filter(b => b && b.x1 - b.x0 > W * 0.1)
+    .map(b => [(b.y1 - b.y0) / (b.x1 - b.x0), b.x1 - b.x0]).filter(([t]) => Math.abs(t) < 0.09).sort((a, b) => a[0] - b[0]);
+  let half = s.reduce((a, x) => a + x[1], 0) / 2;
+  for (const [t, w] of s) if ((half -= w) <= 0) return t;
+  return 0;
+}
+const levelItems = (items, slope) => slope ? items.map(it => ({ ...it, y: it.y + slope * (it.x + it.w / 2) })) : items;
 
 // ===== output formats =====
 // one page as plain text, with every piece of text in about the same place as on the page
@@ -417,36 +578,60 @@ async function getOcr() {
     ocrWorker = await Tesseract.createWorker("eng", 1, {
       logger: m => { if (m.status === "recognizing text") $("stats").textContent = `${ocrLabel} ${Math.round(m.progress * 100)}%`; }
     });
-    // layout mode 4 (one column, mixed text sizes) keeps big letterhead titles and table rows together
-    await ocrWorker.setParameters({ tessedit_pageseg_mode: "4" });
+    // layout mode 6 (one block of text) reads every table row across the page.
+    // Mode 4 skipped whole item rows on photos of striped DO forms.
+    await ocrWorker.setParameters({ tessedit_pageseg_mode: "11" });
   }
   return ocrWorker;
 }
 
-// OCR a canvas into the same {str,x,y,w,h} items the PDF reader gives (y measured upward, like PDF)
-async function ocrCanvas(canvas, label) {
-  const w = await getOcr();
-  ocrLabel = label; $("stats").textContent = label;
-  const { data } = await w.recognize(canvas);
-  const H = canvas.height, items = [];
-  for (const ln of data.lines || []) {
-    const ws = (ln.words || []).filter(wd => wd.text.trim());
+// Tesseract result -> the same {str,x,y,w,h} items the PDF reader gives (y measured upward, like PDF)
+function ocrItems(data, H) {
+  const items = [];
+  (data.lines || []).forEach((ln, li) => {
+    const ws = (ln.words || []).filter(wd => wd.text.trim() && !/^[|!:;,.'"`~_\-—=]+$/.test(wd.text.trim())); // ruled lines read as | or —
     // text size = median word height (ignores letters like g/p/y that stretch one word)
     const hs = ws.map(wd => wd.bbox.y1 - wd.bbox.y0).sort((a, b) => a - b);
     const h = hs[Math.floor(hs.length / 2)] || 10;
-    for (const wd of ws)
-      items.push({ str: wd.text, x: wd.bbox.x0, y: H - ln.bbox.y1, w: wd.bbox.x1 - wd.bbox.x0, h });
-  }
-  return { items, conf: Math.round(data.confidence || 0) };
+    // placed on the line's baseline: big and small print in one row share it, and letters like g/p/y don't move it
+    const b = ln.baseline, bw = b ? b.x1 - b.x0 : 0;
+    for (const wd of ws) {
+      const xc = (wd.bbox.x0 + wd.bbox.x1) / 2;
+      const base = bw > 0 ? b.y0 + (xc - b.x0) * (b.y1 - b.y0) / bw : wd.bbox.y1;
+      items.push({ str: wd.text, x: wd.bbox.x0, y: H - base, w: wd.bbox.x1 - wd.bbox.x0, h, ln: li, conf: wd.confidence }); // ln: which Tesseract line
+    }
+  });
+  return items;
 }
 
+const grayCanvas = (g, w, h) => {
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const ctx = cv.getContext("2d"), im = ctx.createImageData(w, h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) { im.data[j] = im.data[j + 1] = im.data[j + 2] = g[i]; im.data[j + 3] = 255; }
+  ctx.putImageData(im, 0, 0);
+  return cv;
+};
+
+// OCR a photo or scanned page, cleaned first; tilted rows are levelled afterwards
+async function ocrCanvas(canvas, label) {
+  const w = await getOcr();
+  ocrLabel = label; $("stats").textContent = label;
+  const W = canvas.width, H = canvas.height;
+  const g = cleanForOcr(canvas.getContext("2d").getImageData(0, 0, W, H).data, W, H);
+  const { data } = await w.recognize(grayCanvas(g, W, H));
+  return { items: levelItems(ocrItems(data, H), pageSlope(data.lines, W)), conf: Math.round(data.confidence || 0) };
+}
+
+// draw at about 3200 px wide: small text is read much better when letters are ~30 px tall
+const OCR_WIDTH = 3200;
 async function imageToCanvas(file) {
   const bmp = await createImageBitmap(file);
-  const s = Math.min(3, Math.max(1, 2000 / bmp.width)); // enlarge small pictures so OCR reads them better
+  const s = bmp.width < OCR_WIDTH ? Math.min(3, OCR_WIDTH / bmp.width) : Math.max(OCR_WIDTH / bmp.width, Math.min(1, 4200 / bmp.width));
   const cv = document.createElement("canvas");
   cv.width = Math.round(bmp.width * s); cv.height = Math.round(bmp.height * s);
   const ctx = cv.getContext("2d");
   ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(bmp, 0, 0, cv.width, cv.height);
   return cv;
 }
@@ -461,27 +646,28 @@ async function readPdf(file) {
     let items = tc.items.filter(t => "str" in t).map(t => ({
       str: t.str, x: t.transform[4], y: t.transform[5], w: t.width,
       h: Math.hypot(t.transform[2], t.transform[3]) || t.height || 8 }));
-    if (!items.some(t => t.str.trim())) {
+    const scanned = !items.some(t => t.str.trim());
+    if (scanned) {
       // scanned page: render it and OCR it
-      const vp = page.getViewport({ scale: 2.5 });
+      const vp = page.getViewport({ scale: Math.min(6, OCR_WIDTH / page.getViewport({ scale: 1 }).width) });
       const cv = document.createElement("canvas");
       cv.width = vp.width; cv.height = vp.height;
       await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
       const r = await ocrCanvas(cv, `Reading scanned page ${i} of ${file.name}…`);
       items = r.items; confs.push(r.conf);
     } else raw += items.reduce((b, t) => b + t.str.length + 1, 0);
-    pages.push({ items });
+    pages.push({ items, ocr: scanned });
   }
   return { pages, raw, confs };
 }
 
 async function readImage(file) {
   const r = await ocrCanvas(await imageToCanvas(file), `Reading text from ${file.name}…`);
-  return { pages: [{ items: r.items }], raw: 0, confs: [r.conf] };
+  return { pages: [{ items: r.items, ocr: true }], raw: 0, confs: [r.conf] };
 }
 
 const isPdf = f => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
-const isImg = f => /^image\/(png|jpeg|webp)$/.test(f.type) || /\.(png|jpe?g|webp)$/i.test(f.name);
+const isImg = f => /^image\/(png|jpeg|webp|heic|heif)$/.test(f.type) || /\.(png|jpe?g|webp|heic|heif)$/i.test(f.name); // HEIC: iPhone photos (Safari reads them)
 
 async function addFiles(files) {
   for (const f of files) {
@@ -494,7 +680,7 @@ async function addFiles(files) {
         const c = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
         d.warnings.unshift(`Read by OCR (confidence ${c}%). Check numbers against the original.`);
       }
-      // what it would cost Hermes to read this file itself
+      // what it would cost to read this file itself
       if (isPdf(f)) usedPdfSkill = true;
       costTok += (raw ? PER_FILE_TOK + Math.round(raw / 4 * 1.2) : 0) + confs.length * IMG_TOK;
       docs.push(d);
@@ -523,10 +709,10 @@ function updateStats() {
   if (!docs.length) return;
   const outTok = Math.round($("out").value.length / 4);
   const rows = docs.reduce((a, d) => a + d.items.length, 0);
-  // Hermes reading the files itself: PDF skill instructions (once) + per-file tool calls + raw text as JSON, or ~1,600 per image it views
+  // reading the files itself: PDF skill instructions (once) + per-file tool calls + raw text as JSON, or ~1,600 per image it views
   const pdfTok = (usedPdfSkill ? SKILL_TOK : 0) + costTok;
   const pct = Math.max(0, Math.round((1 - outTok / pdfTok) * 100));
-  $("stats").innerHTML = `${docs.length} file${docs.length > 1 ? "s" : ""} · ${rows} item rows · clean output ≈ <b>${outTok.toLocaleString()} tokens</b> · Hermes reading the files ≈ ${pdfTok.toLocaleString()} tokens · about <b>${pct}% less</b>`;
+  $("stats").innerHTML = `${docs.length} file${docs.length > 1 ? "s" : ""} · ${rows} item rows · clean output ≈ <b>${outTok.toLocaleString()} tokens</b> · reading the files ≈ ${pdfTok.toLocaleString()} tokens · about <b>${pct}% less</b>`;
 }
 
 function save(blob, name) {
@@ -537,6 +723,58 @@ function save(blob, name) {
 const baseName = () => docs.length === 1 ? docs[0].file.replace(/\.(pdf|png|jpe?g|webp)$/i, "") : "converted";
 
 $("drop").onclick = () => $("file").click();
+
+// ===== scan with camera =====
+// phones: the phone's own camera app (sharpest picture, autofocus, flash); the photo goes straight in.
+// computers: a live camera view; each capture keeps only the page inside the frame, Done reads them all.
+const scanName = n => { const d = new Date(), p = x => String(x).padStart(2, "0");
+  return `scan-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${n ? "-" + n : ""}.jpg`; };
+let camStream = null, camShots = [];
+$("scan").onclick = () => {
+  const phone = matchMedia("(pointer: coarse)").matches;
+  if (phone || !navigator.mediaDevices?.getUserMedia) $("cam").click(); else openCam();
+};
+$("cam").onchange = e => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (f) addFiles([new File([f], scanName(), { type: f.type || "image/jpeg" })]);
+};
+// the page frame: A4 shape, as big as fits in the picture
+function camRect(vw, vh) {
+  let h = vh * 0.94, w = h / 1.414;
+  if (w > vw * 0.94) { w = vw * 0.94; h = w * 1.414; }
+  return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
+}
+async function openCam() {
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+  } catch (e) { $("cam").click(); return; } // no camera or not allowed: fall back to choosing a picture
+  const v = $("camVideo");
+  v.srcObject = camStream; camShots = []; $("camCount").textContent = "";
+  $("camBox").hidden = false;
+  v.onloadedmetadata = placeFrame;
+}
+function placeFrame() {
+  const v = $("camVideo"), r = camRect(v.videoWidth, v.videoHeight), f = $("camFrame").style;
+  f.left = r.x / v.videoWidth * 100 + "%"; f.top = r.y / v.videoHeight * 100 + "%";
+  f.width = r.w / v.videoWidth * 100 + "%"; f.height = r.h / v.videoHeight * 100 + "%";
+}
+function closeCam() {
+  camStream?.getTracks().forEach(t => t.stop()); camStream = null;
+  $("camVideo").srcObject = null; $("camBox").hidden = true;
+}
+$("camShot").onclick = () => {
+  const v = $("camVideo"); if (!v.videoWidth) return;
+  const r = camRect(v.videoWidth, v.videoHeight), cv = document.createElement("canvas");
+  cv.width = Math.round(r.w); cv.height = Math.round(r.h);
+  cv.getContext("2d").drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cv.width, cv.height);
+  const n = camShots.length + 1;
+  cv.toBlob(b => { camShots.push(new File([b], scanName(n), { type: "image/jpeg" })); $("camCount").textContent = `${camShots.length} page${camShots.length > 1 ? "s" : ""} captured`; }, "image/jpeg", 0.95);
+  const fl = $("camFlash").style; fl.transition = "none"; fl.opacity = 0.8;
+  requestAnimationFrame(() => { fl.transition = "opacity .25s"; fl.opacity = 0; });
+};
+$("camDone").onclick = () => { const shots = camShots; camShots = []; closeCam(); if (shots.length) addFiles(shots); };
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("camBox").hidden) $("camDone").click(); });
 $("file").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
 $("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
 $("drop").ondragleave = () => $("drop").classList.remove("over");
