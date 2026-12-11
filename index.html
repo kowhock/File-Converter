@@ -236,6 +236,45 @@ function coName(t) {
   return (m ? m[1] : t).trim();
 }
 
+// OCR often drops a thin "/" or "." in a blurry picture: 1/2" comes out 12", 8.50 comes out 850.
+// Nothing is changed (a real 12" or 850 exists); the cell is flagged with what it may be.
+const FRACTION = { 12: "1/2", 14: "1/4", 18: "1/8", 34: "3/4", 38: "3/8", 58: "5/8", 78: "7/8", 116: "1/16", 316: "3/16",
+  516: "5/16", 716: "7/16", 916: "9/16", 112: "1-1/2", 114: "1-1/4", 134: "1-3/4", 212: "2-1/2" };
+function checkOcrSlips(doc) {
+  const flags = doc.items.map(() => ({}));
+  doc.items.forEach((r, i) => {
+    for (const k of ["description", "code"]) {
+      const hits = [...String(r[k] || "").matchAll(/(?:^|[^\d\/.\-])(\d{2,3})\s?(["”“'’°*]|in\b|inch)/gi)].filter(m => FRACTION[m[1]]);
+      if (hits.length) flags[i][k] = hits.map(m => `"${m[1]}${m[2]}" may be ${FRACTION[m[1]]}"`).join(", ");
+    }
+  });
+  for (const k of ["unit_price", "amount"]) {
+    const vals = doc.items.map(r => String(r[k] ?? ""));
+    const dec = vals.filter(v => /^\d[\d,]*\.\d{2}$/.test(v)).length;
+    vals.forEach((v, i) => {
+      if (!v) return;
+      if (!isNum(v)) flags[i][k] = `${k.replace("_", " ")} "${v}" is not a number`;
+      else if (dec >= 1 && /^\d{3,}$/.test(v)) flags[i][k] = `${k.replace("_", " ")} "${v}" may be ${v.slice(0, -2)}.${v.slice(-2)}`;
+    });
+  }
+  return flags;
+}
+
+// how sharp a picture is (px = RGBA, about 1000 px wide): the average step across the strongest 2% of edges.
+// A sharp photo of a page scores about 80; a blurry one 15-30, where "/" and "." start to get lost.
+const SHARP_OK = 45;
+function sharpness(px, w, h, box) {
+  const [x0, y0, x1, y1] = box || [0, 0, w, h], hist = new Uint32Array(256);
+  for (let y = Math.max(0, y0 | 0); y < Math.min(h - 1, y1); y++) for (let x = Math.max(0, x0 | 0); x < Math.min(w - 1, x1); x++) {
+    const i = (y * w + x) * 4 + 1, g = Math.max(Math.abs(px[i] - px[i + 4]), Math.abs(px[i] - px[i + w * 4]));
+    hist[g]++;
+  }
+  let total = 0; for (const c of hist) total += c;
+  let need = Math.max(1, total * 0.02), sum = 0, cnt = 0;
+  for (let g = 255; g >= 0 && need > 0; g--) { const take = Math.min(hist[g], need); sum += take * g; cnt += take; need -= take; }
+  return cnt ? sum / cnt : 0;
+}
+
 // 3. cleaning helpers
 const num = s => {
   if (s == null) return "";
@@ -248,6 +287,9 @@ const isNum = s => /^-?\d+(\.\d+)?$/.test(num(s));
 const MON = { jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12 };
 function date(s) {
   if (!s) return "";
+  // "01122026": the slashes lost by OCR (only after a Date label, and only if it is a real date)
+  const e = /^(\d{2})(\d{2})(\d{4})$/.exec(s.trim());
+  if (e && +e[1] >= 1 && +e[1] <= 31 && +e[2] >= 1 && +e[2] <= 12) return `${e[3]}-${e[2]}-${e[1]}`;
   let m = s.match(/(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})/);
   if (m) { let y = +m[3]; if (y < 100) y += 2000; return `${y}-${String(m[2]).padStart(2,"0")}-${String(m[1]).padStart(2,"0")}`; }
   m = s.match(/(\d{4})[\/.\-](\d{1,2})[\/.\-](\d{1,2})/);
@@ -259,10 +301,10 @@ function date(s) {
 
 // 4. header fields (invoice no, date, ...)
 const FIELDS = [
-  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["date", /\bdate\s*[^\w\s]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
+  ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/#]*)/i],
+  ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/#]*)/i],
+  ["po_no", /(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/#]*)/i],
+  ["date", /\bdate\s*[^\w\s]?\s*(\d{8}(?!\d)|\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
   ["terms", /\bterms?\s*[^\w\s]?\s*(\d+\s*days?|c\.?o\.?d\.?|cash)/i],
   ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
 ];
@@ -400,6 +442,7 @@ function convert(pages, fileName = "") {
   const order = ["no", "code", "description", "qty", "uom", "unit_price", "amount"];
   doc.columns = order.filter(c => used.has(c) && c !== "no");
 
+  doc.itemFlags = checkOcrSlips(doc);
   doc.itemConf = doc.itemConf.map(rc => Object.fromEntries(Object.entries(rc).map(([k, cs]) => [k, sure(k, cs)]).filter(([, c]) => c != null)));
   // checks
   // OCR: how sure it was of the values taken out (logos, stamps and handwriting elsewhere on the page don't count)
@@ -413,6 +456,8 @@ function convert(pages, fileName = "") {
         .map(([k, c]) => `row ${i + 1} ${NAMES[k] || k} "${doc.items[i][k]}" (${Math.round(c)}%)`)),
     ];
     if (low.length) doc.warnings.push(`OCR was less sure of these, check them: ${low.join(", ")}.`);
+    const slips = doc.itemFlags.flatMap((f, i) => Object.values(f).map(m => `row ${i + 1}: ${m}`));
+    if (slips.length) doc.warnings.push(`A "/" or "." may have been lost: ${slips.join("; ")}.`);
   }
   for (const r of doc.items) {
     if (isNum(r.qty) && isNum(r.unit_price) && isNum(r.amount) &&
@@ -743,11 +788,12 @@ function toXlsx(docs) {
       cell(docNo(d), "", fc(d, d.fields.do_no ? "do_no" : "invoice_no")), cell(d.fields.po_no, "", fc(d, "po_no"))];
     if (!d.items.length) { irows.push([...base(), cell(""), cell("(no item rows found)"), cell(""), cell(""), cell(""), cell(""), cell(d.warnings.join(" ")), cell(d.file)]); continue; }
     d.items.forEach((r, i) => {
-      const rc = d.itemConf?.[i] || {}, n = irows.length + 2;
+      const rc = { ...(d.itemConf?.[i] || {}) }, fl = d.itemFlags?.[i] || {}, n = irows.length + 2;
+      for (const k in fl) rc[k] = Math.min(rc[k] ?? 100, 0); // flagged: highlight the cell
       let amount = cell(r.amount, "money", rc.amount);
       if ((r.amount == null || r.amount === "") && isNum(r.qty) && isNum(r.unit_price))
         amount = { t: "n", f: `G${n}*I${n}`, v: +r.qty * +r.unit_price, z: "#,##0.00" };
-      const check = Object.entries(rc).filter(([k, c]) => c < LOW_CONF && k !== "no").map(([k, c]) => `${k.replace("_", " ")} ${Math.round(c)}%`);
+      const check = [...Object.values(fl), ...Object.entries(d.itemConf?.[i] || {}).filter(([k, c]) => c < LOW_CONF && k !== "no" && !fl[k]).map(([k, c]) => `${k.replace("_", " ")} ${Math.round(c)}% sure`)];
       if (isNum(r.qty) && isNum(r.unit_price) && isNum(r.amount) && Math.abs(r.qty * r.unit_price - r.amount) > 0.02) check.push("qty × price ≠ amount");
       irows.push([...base(), cell(r.no || i + 1, "qty"), cell(r.description, "", rc.description), cell(r.qty, "qty", rc.qty), cell(r.uom, "", rc.uom),
         cell(r.unit_price, "money", rc.unit_price), amount, cell(check.length ? "Check: " + check.join(", ") : ""), cell(d.file)]);
@@ -794,7 +840,8 @@ async function getOcr() {
 function ocrItems(data, H) {
   const items = [];
   (data.lines || []).forEach((ln, li) => {
-    const ws = (ln.words || []).filter(wd => wd.text.trim() && !/^[|!:;,.'"`~_\-—=]+$/.test(wd.text.trim())); // ruled lines read as | or —
+    // only table-line junk is dropped (a ruled line read as | or ───); - " ' : . / and the rest are kept
+    const ws = (ln.words || []).filter(wd => wd.text.trim() && !/^(?:[|¦‖]+|[_\-—–=]{3,})$/.test(wd.text.trim()));
     // text size = median word height (ignores letters like g/p/y that stretch one word)
     const hs = ws.map(wd => wd.bbox.y1 - wd.bbox.y0).sort((a, b) => a - b);
     const h = hs[Math.floor(hs.length / 2)] || 10;
@@ -824,7 +871,7 @@ async function ocrCanvas(canvas, label) {
   const W = canvas.width, H = canvas.height;
   const g = cleanForOcr(canvas.getContext("2d").getImageData(0, 0, W, H).data, W, H);
   const { data } = await w.recognize(grayCanvas(g, W, H));
-  return { items: levelItems(ocrItems(data, H), pageSlope(data.lines, W)), conf: Math.round(data.confidence || 0) };
+  return { items: levelItems(ocrItems(data, H), pageSlope(data.lines, W)), conf: Math.round(data.confidence || 0), sharp: sharpIn(canvas, W, H) };
 }
 
 // draw at about 3200 px wide: small text is read much better when letters are ~30 px tall
@@ -843,7 +890,7 @@ async function imageToCanvas(file) {
 
 async function readPdf(file) {
   const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-  const pages = [], confs = [];
+  const pages = [], confs = [], sharps = [];
   let raw = 0;
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -859,16 +906,16 @@ async function readPdf(file) {
       cv.width = vp.width; cv.height = vp.height;
       await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
       const r = await ocrCanvas(cv, `Reading scanned page ${i} of ${file.name}…`);
-      items = r.items; confs.push(r.conf);
+      items = r.items; confs.push(r.conf); sharps.push(r.sharp);
     } else raw += items.reduce((b, t) => b + t.str.length + 1, 0);
     pages.push({ items, ocr: scanned });
   }
-  return { pages, raw, confs };
+  return { pages, raw, confs, sharps };
 }
 
 async function readImage(file) {
   const r = await ocrCanvas(await imageToCanvas(file), `Reading text from ${file.name}…`);
-  return { pages: [{ items: r.items, ocr: true }], raw: 0, confs: [r.conf] };
+  return { pages: [{ items: r.items, ocr: true }], raw: 0, confs: [r.conf], sharps: [r.sharp] };
 }
 
 const isPdf = f => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
@@ -879,11 +926,13 @@ async function addFiles(files) {
     if (!isPdf(f) && !isImg(f)) continue;
     $("stats").textContent = `Reading ${f.name}…`;
     try {
-      const { pages, raw, confs } = isPdf(f) ? await readPdf(f) : await readImage(f);
+      const { pages, raw, confs, sharps = [] } = isPdf(f) ? await readPdf(f) : await readImage(f);
       const d = convert(pages, f.name);
       if (confs.length) {
         const c = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
         d.ocrConf = c;
+        const blurry = sharps.map((v, i) => [v, i + 1]).filter(([v]) => v < SHARP_OK);
+        if (blurry.length) d.warnings.unshift(`${sharps.length > 1 ? "Page " + blurry.map(b => b[1]).join(", ") + " is" : "This picture is"} blurry (sharpness ${Math.round(blurry[0][0])}; a sharp photo is about 80): a "/" or "." can get lost, e.g. 1/2 read as 12. Retake it if you can.`);
         d.warnings.unshift(d.valueConf != null
           ? `Read by OCR: ${d.valueConf}% sure of the values taken out (${c}% for the whole page, where logos, stamps and handwriting count too).`
           : `Read by OCR (${c}% sure). Check numbers against the original.`);
@@ -962,6 +1011,14 @@ function drawQuad(g, q, f, color, dim, bw, bh) {
   return P;
 }
 const hint = t => $("sHint").textContent = t;
+// sharpness of a picture (video, image or canvas), measured on a 1000 px wide copy, inside quad q if given
+function sharpIn(src, w, h, q) {
+  const k = 1000 / w, cw = 1000, ch = Math.max(1, Math.round(h * k));
+  const cv = document.createElement("canvas"); cv.width = cw; cv.height = ch;
+  const cx = cv.getContext("2d", { willReadFrequently: true }); cx.drawImage(src, 0, 0, cw, ch);
+  const box = q && [Math.min(...q.map(p => p[0])) * k, Math.min(...q.map(p => p[1])) * k, Math.max(...q.map(p => p[0])) * k, Math.max(...q.map(p => p[1])) * k];
+  return sharpness(cx.getImageData(0, 0, cw, ch).data, cw, ch, box);
+}
 
 async function openScanner() {
   sc.pages = []; renderPages();
@@ -1002,10 +1059,13 @@ function liveTick() {
   sc.last = r.corners;
   if (moved < diag * 0.015) sc.steadySince ||= Date.now(); else sc.steadySince = 0;
   const held = sc.steadySince ? Date.now() - sc.steadySince : 0;
-  drawQuad(g, r.corners, f, held > 400 ? "#3ccf6e" : "#FFC72C", false, bw, bh);
-  if ($("sAuto").checked) {
+  // a blurry picture loses thin marks ("/" in 1/2, decimal points): only a sharp one is captured by itself
+  const sharp = held > 300 ? sharpIn(v, v.videoWidth, v.videoHeight, r.corners) >= SHARP_OK : false;
+  drawQuad(g, r.corners, f, sharp ? "#3ccf6e" : "#FFC72C", false, bw, bh);
+  if (held > 300 && !sharp) hint("Too blurry: hold steady, move a little further away so it can focus, or add light.");
+  else if ($("sAuto").checked) {
     hint(held ? "Hold still…" : "Page found. Hold still to capture.");
-    if (held > 1200) capture();
+    if (held > 1200 && sharp) capture();
   } else hint("Page found. Tap Capture.");
 }
 async function capture() {
@@ -1035,7 +1095,9 @@ function toAdjust(cv) {
   const r = detectIn(cv, cv.width, cv.height);
   sc.quad = r.corners;
   $("sLive").hidden = true; $("sAdj").hidden = false; $("sv").hidden = true; $("sOverlay").hidden = true; $("sAdjust").hidden = false; $("sMsg").textContent = "";
-  hint(r.found ? "Drag the corners if they are not on the page's corners, then Keep page." : "Page edges not found: drag the four corners onto the page's corners.");
+  const blur = sharpIn(cv, cv.width, cv.height, r.found ? r.corners : null) < SHARP_OK;
+  hint((blur ? "This picture is blurry: \"/\" and \".\" may be lost (1/2 read as 12). Retake recommended. " : "") +
+    (r.found ? "Drag the corners if they are not on the page's corners, then Keep page." : "Page edges not found: drag the four corners onto the page's corners."));
   drawAdjust();
 }
 function drawAdjust() {
