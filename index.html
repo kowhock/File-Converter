@@ -6,7 +6,8 @@
 <title>PDF to Clean Text</title>
 <link rel="icon" type="image/png" href="favicon.png">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<!-- SheetJS with cell styles (bold headers, highlighted cells to check); same XLSX API -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <style>
   :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1b; --muted:#6b6a66; --line:#e3e1dc; --accent:#FFC72C; --on-accent:#1d1d1b; --warn:#a15c07; --warnbg:#fdf4e7; }
@@ -38,13 +39,21 @@
   .opts input[type=number] { width:110px; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--ink); font:inherit; }
   .note { color:var(--muted); font-size:12px; margin-top:10px; }
   .scanrow { display:flex; justify-content:center; margin-top:12px; }
-  #camBox { position:fixed; inset:0; background:rgba(0,0,0,.92); z-index:10; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:16px; }
-  #camBox[hidden] { display:none; }
-  #camView { position:relative; max-width:100%; max-height:calc(100vh - 110px); }
-  #camView video { display:block; max-width:100%; max-height:calc(100vh - 110px); border-radius:8px; }
-  #camFrame { position:absolute; border:3px solid var(--accent); border-radius:6px; box-shadow:0 0 0 9999px rgba(0,0,0,.45); pointer-events:none; }
-  #camFlash { position:absolute; inset:0; background:#fff; opacity:0; transition:opacity .25s; pointer-events:none; border-radius:8px; }
-  #camBox .row { display:flex; gap:10px; align-items:center; color:#fff; font-size:14px; }
+  #scanBox { position:fixed; inset:0; background:#111; z-index:10; display:flex; flex-direction:column; color:#eee; }
+  #scanBox[hidden] { display:none; }
+  #stage { position:relative; flex:1; min-height:0; touch-action:none; }
+  #stage video, #stage canvas { position:absolute; inset:0; width:100%; height:100%; }
+  #stage video { object-fit:contain; }
+  #sMsg { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); max-width:80%; text-align:center; color:#ccc; }
+  #sHint { text-align:center; font-size:14px; padding:8px 12px 0; min-height:28px; }
+  .srow { display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:8px; padding:8px 12px; }
+  .srow[hidden] { display:none; }
+  .srow label { font-size:14px; display:flex; align-items:center; gap:6px; }
+  #sShot { padding:12px 28px; font-size:16px; border-radius:999px; }
+  #sPages { display:flex; gap:8px; overflow-x:auto; padding:0 12px; min-height:0; }
+  #sPages .pg { position:relative; flex:none; }
+  #sPages img { height:64px; display:block; border-radius:4px; border:1px solid #444; }
+  #sPages button { position:absolute; top:-6px; right:-6px; width:22px; height:22px; border-radius:50%; border:0; background:#e5484d; color:#fff; cursor:pointer; line-height:22px; padding:0; }
 </style>
 </head>
 <body>
@@ -53,13 +62,26 @@
   <p class="sub">Turn invoices and delivery orders (PDF, PNG or JPEG) into small, tidy CSV / text / markdown / page layout, so it doesn't spend tokens reading raw PDFs or photos. Files stay on your computer.</p>
 
   <div id="drop"><b>Drop PDFs or images here</b> or click to choose<br><span class="note">You can add several at once</span></div>
-  <div class="scanrow"><button class="btn primary" id="scan">Scan with camera</button></div>
+  <div class="scanrow"><button class="btn primary" id="scan">Scan document</button></div>
   <input id="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp" multiple hidden>
   <input id="cam" type="file" accept="image/*" capture="environment" hidden>
-  <div id="camBox" hidden>
-    <div id="camView"><video id="camVideo" autoplay playsinline muted></video><div id="camFrame"></div><div id="camFlash"></div></div>
-    <div class="row"><span>Fit the page inside the yellow frame, flat and well lit.</span></div>
-    <div class="row"><button class="btn primary" id="camShot">Capture page</button><button class="btn" id="camDone">Done</button><span id="camCount"></span></div>
+  <input id="pick" type="file" accept="image/*" hidden>
+  <div id="scanBox" hidden>
+    <div id="stage"><video id="sv" autoplay playsinline muted></video><canvas id="sOverlay"></canvas><canvas id="sAdjust" hidden></canvas><div id="sMsg"></div></div>
+    <div id="sHint"></div>
+    <div class="srow" id="sLive">
+      <button class="btn primary" id="sShot">Capture</button>
+      <label><input type="checkbox" id="sAuto" checked> Auto capture</label>
+      <button class="btn" id="sCamApp">Phone camera</button>
+      <button class="btn" id="sPhoto">From a photo</button>
+    </div>
+    <div class="srow" id="sAdj" hidden>
+      <button class="btn" id="sRetake">Retake</button>
+      <button class="btn" id="sReset">Use whole picture</button>
+      <button class="btn primary" id="sKeep">Keep page</button>
+    </div>
+    <div id="sPages"></div>
+    <div class="srow"><button class="btn" id="sCancel">Cancel</button><button class="btn primary" id="sDone" disabled>Read pages</button></div>
   </div>
 
   <div class="bar">
@@ -117,8 +139,8 @@ function toLines(items) {
       if (last && gap < Math.max(it.h, 6) * 0.9) {
         last.text += (gap > it.h * 0.15 ? " " : "") + it.str.trim();
         last.x1 = Math.max(last.x1, it.x + it.w);
-        if (it.conf != null) last.conf = Math.min(last.conf ?? 100, it.conf);
-      } else chunks.push({ text: it.str.trim(), x0: it.x, x1: it.x + it.w, h: it.h, conf: it.conf });
+        if (it.conf != null) last.confs.push(it.conf);
+      } else chunks.push({ text: it.str.trim(), x0: it.x, x1: it.x + it.w, h: it.h, confs: it.conf != null ? [it.conf] : [] });
     }
     l.chunks = chunks.filter(c => c.text);
     l.text = l.chunks.map(c => c.text).join("  ");
@@ -240,7 +262,7 @@ const FIELDS = [
   ["invoice_no", /(?:tax\s*)?invoice\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
   ["do_no", /(?:d\s*\/?\s*o|delivery\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
   ["po_no", /(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*(?:no|number|#)\.?\s*[^\w\s]?\s*([A-Z]{1,6} \d{3,}[\w\-\/]*|[A-Z0-9][\w\-\/]*)/i],
-  ["date", /\bdate\s*[:\-]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
+  ["date", /\bdate\s*[^\w\s]?\s*(\d{1,4}[\/.\-]\d{1,2}[\/.\-]\d{1,4}|\d{1,2}[\s\-]*[A-Za-z]{3,9}[\s\-,]*\d{4})/i],
   ["terms", /\bterms?\s*[^\w\s]?\s*(\d+\s*days?|c\.?o\.?d\.?|cash)/i],
   ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
 ];
@@ -250,7 +272,11 @@ function convert(pages, fileName = "") {
   const doc = { file: fileName, fields: {}, items: [], totals: [], text: [], warnings: [] };
   // OCR only: how sure the OCR was (0-100) of each value taken out: fieldConf[key], itemConf[row][column]
   doc.fieldConf = {}; doc.itemConf = [];
-  const lo = (...cs) => { const v = cs.filter(c => c != null); return v.length ? Math.min(...v) : undefined; };
+  // a value's sureness from its words' sureness: numbers by their weakest word (one wrong digit matters),
+  // names and descriptions by their typical word (a Chinese word read as junk shouldn't flag the whole row)
+  const NUMERIC = /^(qty|unit_price|amount|do_no|invoice_no|po_no|date|terms)$/;
+  const sure = (k, cs) => { cs = cs.filter(c => c != null).sort((a, b) => a - b); return !cs.length ? undefined : NUMERIC.test(k) ? cs[0] : cs[cs.length >> 1]; };
+  const lo = (...cs) => cs.flat();
   let unlabelledConf;
   doc.layout = pages.map(p => pageLayout(p.items));
   let unlabelledCustomer = "";
@@ -267,7 +293,7 @@ function convert(pages, fileName = "") {
     // OCR noise (a stamp, a logo) can be the "biggest text": it needs a real word, and is never Kow Hock (always the customer)
     // on OCR pages letter sizes are guesses, so the company name (Sdn Bhd, Enterprise, ...) above the title is used first
     const ocrCo = pages[0].ocr && head.slice(0, titleAt < 0 ? head.length : titleAt).flatMap(l => l.chunks).find(c => COMPANY.test(c.text) && !OWN.test(c.text));
-    if (ocrCo) { doc.fields.supplier = coName(ocrCo.text); doc.fieldConf.supplier = ocrCo.conf; }
+    if (ocrCo) { doc.fields.supplier = coName(ocrCo.text); doc.fieldConf.supplier = sure("supplier", ocrCo.confs); }
     else if (top && !TITLE.test(top.text) && /[A-Za-z]{4}/.test(top.text) && !OWN.test(top.text)) doc.fields.supplier = top.text.replace(/\s{2,}/g, " ");
     else {
       const c = head.slice(0, titleAt < 0 ? head.length : titleAt).flatMap(l => l.chunks).find(c => COMPANY.test(c.text) && !OWN.test(c.text));
@@ -285,13 +311,13 @@ function convert(pages, fileName = "") {
       const first = head[own].chunks.find(c => OWN.test(c.text)), next = head[own + 1]?.chunks[0];
       const two = next && COMPANY.test(next.text) && !next.text.includes(":") && Math.abs(next.x0 - first.x0) < first.h * 2;
       unlabelledCustomer = coName(first.text + (two && !COMPANY.test(first.text) ? " " + next.text : ""));
-      unlabelledConf = lo(first.conf, two ? next.conf : null);
+      unlabelledConf = sure("bill_to", lo(first.confs, two ? next.confs : []));
     }
   }
   if (pages.every(p => !p.items.some(i => i.str.trim())))
     doc.warnings.push("No text found, even with OCR. The image may be too blurry, small or rotated.");
 
-  let cols = null, seen = new Map(), lastY = Infinity;
+  let cols = null, seen = new Map(), lastY = Infinity, firstDate = null;
   pages.forEach((page, pi) => {
     const lines = toLines(page.items);
     let inTable = false, ended = false;
@@ -312,7 +338,7 @@ function convert(pages, fileName = "") {
         if (totalLabel(l, cols) || prose) { inTable = false; ended = true; if (prose) { const key = l.text.trim(); if (!seen.has(key)) { seen.set(key, 1); doc.text.push(l.chunks.map(c => c.text).join(" | ")); } continue; } }
         else {
           const row = {}, rc = {};
-          for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; rc[k] = lo(rc[k], c.conf); }
+          for (const c of l.chunks) { const k = colFor(c, cols); row[k] = row[k] ? row[k] + " " + c.text : c.text; rc[k] = lo(rc[k] || [], c.confs); }
           // "5 TIN" read as one piece in the quantity column: quantity 5, unit TIN
           const qu = !row.uom && row.qty && row.qty.match(/^(\d[\d,]*(?:\.\d+)?)\s*([A-Za-z]{1,6}\.?)$/);
           if (qu) { row.qty = qu[1]; row.uom = qu[2]; rc.uom = rc.qty; }
@@ -325,7 +351,7 @@ function convert(pages, fileName = "") {
           if (prev && lastY - l.y < lh * 3 && only.every(k => ["description", "code", "no"].includes(k))) {
             lastY = l.y;
             prev.description = [prev.description, row.description || row.code || row.no].filter(Boolean).join(" ");
-            const pc = doc.itemConf[doc.itemConf.length - 1]; pc.description = lo(pc.description, rc.description, rc.code, rc.no);
+            const pc = doc.itemConf[doc.itemConf.length - 1]; pc.description = lo(pc.description || [], rc.description || [], rc.code || [], rc.no || []);
             continue;
           }
           continue; // stray line inside table
@@ -338,13 +364,16 @@ function convert(pages, fileName = "") {
         doc.totals.push([label.text.replace(/[:\s]+$/, "").toLowerCase().replace(/\s+/g, "_").replace(/[^\w%]/g, ""), num(lastNum.text)]);
         continue;
       }
+      // a date with its label misread ("ate" for "Date"): the first dd/mm/yyyy outside the table is kept as a stand-in
+      const dm = !firstDate && l.text.match(/(?:^|[^\d\/.\-])(\d{1,2}[\/.\-]\d{1,2}[\/.\-](?:\d{4}|\d{2}))(?![\d\/.\-])/);
+      if (dm) { const c = l.chunks.find(c => c.text.includes(dm[1])); firstDate = [date(dm[1]), sure("date", c ? c.confs : [])]; }
       for (const [k, re] of FIELDS) {
         const m = l.text.match(re);
         if (m && !doc.fields[k]) {
           doc.fields[k] = k === "date" ? date(m[1]) : m[1].trim();
           // the pieces of the line that hold the value
           const parts = m[1].split(/\s+/), hit = l.chunks.filter(c => parts.some(t => c.text.includes(t)));
-          doc.fieldConf[k] = lo(...hit.map(c => c.conf));
+          doc.fieldConf[k] = sure(k, hit.flatMap(c => c.confs));
         }
       }
       // repeated lines (letterhead on every page) only kept once
@@ -353,6 +382,7 @@ function convert(pages, fileName = "") {
     }
   });
 
+  if (!doc.fields.date && firstDate && /^\d{4}-\d{2}-\d{2}$/.test(firstDate[0])) { doc.fields.date = firstDate[0]; doc.fieldConf.date = firstDate[1]; }
   // a labelled customer always wins over the guess
   const guessed = !doc.fields.bill_to && !!unlabelledCustomer;
   if (guessed) { doc.fields.bill_to = unlabelledCustomer; doc.fieldConf.bill_to = unlabelledConf; }
@@ -370,6 +400,7 @@ function convert(pages, fileName = "") {
   const order = ["no", "code", "description", "qty", "uom", "unit_price", "amount"];
   doc.columns = order.filter(c => used.has(c) && c !== "no");
 
+  doc.itemConf = doc.itemConf.map(rc => Object.fromEntries(Object.entries(rc).map(([k, cs]) => [k, sure(k, cs)]).filter(([, c]) => c != null)));
   // checks
   // OCR: how sure it was of the values taken out (logos, stamps and handwriting elsewhere on the page don't count)
   const cs = [...Object.values(doc.fieldConf), ...doc.itemConf.flatMap(c => Object.values(c))].filter(c => c != null);
@@ -480,6 +511,105 @@ function pageSlope(lines, W) {
 }
 const levelItems = (items, slope) => slope ? items.map(it => ({ ...it, y: it.y + slope * (it.x + it.w / 2) })) : items;
 
+// ===== document scanner: find the page in a picture, then flatten it =====
+// findPage: px = RGBA of a small copy of the picture (about 400 px). The page is the biggest bright area
+// (paper is lighter than the table or floor around it); its corners are its outermost points towards each
+// corner of the picture. Returns corners [top-left, top-right, bottom-right, bottom-left] and whether
+// the page was found clearly (if not, the corners are a frame just inside the picture, to drag into place).
+function findPage(px, w, h) {
+  const n = w * h, g = new Float32Array(n), t = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) g[i] = 0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2];
+  // blur (radius 2, across then down) so text and paper texture don't break the page apart
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, c = 0; for (let k = -2; k <= 2; k++) { const xx = x + k; if (xx >= 0 && xx < w) { s += g[y * w + xx]; c++; } } t[y * w + x] = s / c;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0, c = 0; for (let k = -2; k <= 2; k++) { const yy = y + k; if (yy >= 0 && yy < h) { s += t[yy * w + x]; c++; } } g[y * w + x] = s / c;
+  }
+  // bright vs dark split that best separates the two (Otsu)
+  const hist = new Float64Array(256); for (let i = 0; i < n; i++) hist[g[i] | 0]++;
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let wB = 0, sB = 0, best = 0, th = 128;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue; const wF = n - wB; if (!wF) break;
+    sB += i * hist[i]; const d = sB / wB - (sum - sB) / wF, v = wB * wF * d * d;
+    if (v > best) { best = v; th = i; }
+  }
+  // biggest connected bright area
+  const lab = new Int32Array(n), stack = new Int32Array(n);
+  let id = 0, bestId = 0, bestSize = 0;
+  for (let s0 = 0; s0 < n; s0++) {
+    if (lab[s0] || g[s0] <= th) continue;
+    id++; let sp = 0, size = 0; stack[sp++] = s0; lab[s0] = id;
+    while (sp) {
+      const i = stack[--sp], x = i % w; size++;
+      for (const j of [i - w, i + w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1])
+        if (j >= 0 && j < n && !lab[j] && g[j] > th) { lab[j] = id; stack[sp++] = j; }
+    }
+    if (size > bestSize) { bestSize = size; bestId = id; }
+  }
+  const inset = [[0.04 * w, 0.04 * h], [0.96 * w, 0.04 * h], [0.96 * w, 0.96 * h], [0.04 * w, 0.96 * h]];
+  if (bestSize < n * 0.12) return { corners: inset, found: false };
+  const c = [null, null, null, null], v = [Infinity, -Infinity, -Infinity, Infinity];
+  for (let i = 0; i < n; i++) {
+    if (lab[i] !== bestId) continue;
+    const x = i % w, y = (i / w) | 0;
+    if (x + y < v[0]) { v[0] = x + y; c[0] = [x, y]; }
+    if (x - y > v[1]) { v[1] = x - y; c[1] = [x, y]; }
+    if (x + y > v[2]) { v[2] = x + y; c[2] = [x, y]; }
+    if (x - y < v[3]) { v[3] = x - y; c[3] = [x, y]; }
+  }
+  // a clear page fills the shape its corners make (text holes are small); a blob of light does not
+  let area = 0; for (let i = 0; i < 4; i++) { const [x1, y1] = c[i], [x2, y2] = c[(i + 1) % 4]; area += x1 * y2 - x2 * y1; }
+  area = Math.abs(area) / 2;
+  const found = area > n * 0.12 && bestSize / area > 0.75;
+  return { corners: found ? c : inset, found };
+}
+
+// the 3x3 map (homography) taking points of the flat output page to points of the picture
+function homography(from, to) {
+  const A = [];
+  for (let i = 0; i < 4; i++) {
+    const [x, y] = from[i], [u, v] = to[i];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y, u], [0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+  }
+  for (let col = 0; col < 8; col++) { // Gaussian elimination
+    let p = col; for (let r = col + 1; r < 8; r++) if (Math.abs(A[r][col]) > Math.abs(A[p][col])) p = r;
+    [A[col], A[p]] = [A[p], A[col]];
+    for (let r = 0; r < 8; r++) if (r !== col) { const f = A[r][col] / A[col][col]; for (let k = col; k < 9; k++) A[r][k] -= f * A[col][k]; }
+  }
+  return [...A.map((r, i) => r[8] / r[i]), 1];
+}
+
+// size of the flat page: its longest top/bottom and left/right edges, at most `max` px on the long side
+function pageSize(q, max = 3508) {
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  let W = Math.max(d(q[0], q[1]), d(q[3], q[2])), H = Math.max(d(q[0], q[3]), d(q[1], q[2]));
+  const s = Math.min(1, max / Math.max(W, H));
+  return [Math.max(1, Math.round(W * s)), Math.max(1, Math.round(H * s))];
+}
+
+// flatten: cut the page out of the picture (RGBA px, w x h) and straighten it into a W x H rectangle
+function warpPage(px, w, h, q, W, H) {
+  const m = homography([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]], q), out = new Uint8ClampedArray(W * H * 4);
+  const w4 = w * 4;
+  for (let y = 0; y < H; y++) {
+    // along a row the map is a ratio of straight lines: step numerators and denominator instead of recomputing
+    let nx = m[1] * y + m[2], ny = m[4] * y + m[5], z = m[7] * y + 1, o = y * W * 4;
+    for (let x = 0; x < W; x++, nx += m[0], ny += m[3], z += m[6], o += 4) {
+      let sx = nx / z, sy = ny / z;
+      sx = sx < 0 ? 0 : sx > w - 1.001 ? w - 1.001 : sx; sy = sy < 0 ? 0 : sy > h - 1.001 ? h - 1.001 : sy;
+      const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0, i = y0 * w4 + x0 * 4;
+      const a = (1 - fx) * (1 - fy), b = fx * (1 - fy), c = (1 - fx) * fy, d = fx * fy;
+      out[o] = px[i] * a + px[i + 4] * b + px[i + w4] * c + px[i + w4 + 4] * d;
+      out[o + 1] = px[i + 1] * a + px[i + 5] * b + px[i + w4 + 1] * c + px[i + w4 + 5] * d;
+      out[o + 2] = px[i + 2] * a + px[i + 6] * b + px[i + w4 + 2] * c + px[i + w4 + 6] * d;
+      out[o + 3] = 255;
+    }
+  }
+  return out;
+}
+
 // ===== output formats =====
 // one page as plain text, with every piece of text in about the same place as on the page
 function pageLayout(items) {
@@ -564,6 +694,70 @@ function toMD(docs) {
   }).join("\n\n---\n\n");
 }
 
+
+// ===== Excel =====
+// Sheet "Items": one row per item, with its document's details on every row, ready to filter, sort and pivot.
+// Sheet "Documents": one row per file. Dates and numbers are real Excel values; document numbers stay
+// text (keeps leading zeros); Amount is a formula when the document has none; cells OCR was less sure
+// of are yellow, with the reason in the Check column.
+function toXlsx(docs) {
+  const serial = v => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || ""); return m ? (Date.UTC(+m[1], m[2] - 1, +m[3]) - Date.UTC(1899, 11, 30)) / 864e5 : null; };
+  const HEAD = { font: { bold: true, color: { rgb: "1D1D1B" } }, fill: { fgColor: { rgb: "FFC72C" } }, alignment: { vertical: "center", wrapText: true },
+    border: { bottom: { style: "thin", color: { rgb: "999999" } } } };
+  const CHECK = { fill: { fgColor: { rgb: "FFF2CC" } } };
+  const cell = (v, kind, conf) => {
+    let c;
+    if (v == null || v === "") c = { t: "s", v: "" };
+    else if (kind === "date") { const n = serial(v); c = n != null ? { t: "n", v: n, z: "dd/mm/yyyy" } : { t: "s", v: String(v) }; }
+    else if (kind === "money" || kind === "qty") { const ok = isNum(v); c = ok ? { t: "n", v: +num(v), z: kind === "money" ? "#,##0.00" : "#,##0.###" } : { t: "s", v: String(v) }; }
+    else c = { t: "s", v: String(v) };
+    if (conf != null && conf < LOW_CONF) c.s = CHECK;
+    return c;
+  };
+  const sheet = (head, rows, widths) => {
+    const aoa = [head.map(h => ({ t: "s", v: h, s: HEAD })), ...rows];
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws["!cols"] = widths.map(w => ({ wch: w }));
+    ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: aoa.length - 1, c: head.length - 1 } }) };
+    return ws;
+  };
+  const docNo = d => d.fields.do_no || d.fields.invoice_no || "";
+  const fc = (d, k) => d.fieldConf?.[k];
+
+  // Items
+  const IH = ["Date", "Supplier", "DO / Invoice No", "PO No", "Item", "Description", "Qty", "UOM", "Unit Price", "Amount", "Check", "File"];
+  const irows = [];
+  for (const d of docs) {
+    const base = r => [cell(d.fields.date, "date", fc(d, "date")), cell(d.fields.supplier, "", fc(d, "supplier")),
+      cell(docNo(d), "", fc(d, d.fields.do_no ? "do_no" : "invoice_no")), cell(d.fields.po_no, "", fc(d, "po_no"))];
+    if (!d.items.length) { irows.push([...base(), cell(""), cell("(no item rows found)"), cell(""), cell(""), cell(""), cell(""), cell(d.warnings.join(" ")), cell(d.file)]); continue; }
+    d.items.forEach((r, i) => {
+      const rc = d.itemConf?.[i] || {}, n = irows.length + 2;
+      let amount = cell(r.amount, "money", rc.amount);
+      if ((r.amount == null || r.amount === "") && isNum(r.qty) && isNum(r.unit_price))
+        amount = { t: "n", f: `G${n}*I${n}`, v: +r.qty * +r.unit_price, z: "#,##0.00" };
+      const check = Object.entries(rc).filter(([k, c]) => c < LOW_CONF && k !== "no").map(([k, c]) => `${k.replace("_", " ")} ${Math.round(c)}%`);
+      if (isNum(r.qty) && isNum(r.unit_price) && isNum(r.amount) && Math.abs(r.qty * r.unit_price - r.amount) > 0.02) check.push("qty × price ≠ amount");
+      irows.push([...base(), cell(r.no || i + 1, "qty"), cell(r.description, "", rc.description), cell(r.qty, "qty", rc.qty), cell(r.uom, "", rc.uom),
+        cell(r.unit_price, "money", rc.unit_price), amount, cell(check.length ? "Check: " + check.join(", ") : ""), cell(d.file)]);
+    });
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet(IH, irows, [11, 30, 14, 13, 6, 45, 8, 7, 11, 12, 28, 22]), "Items");
+
+  // Documents
+  const DH = ["File", "Date", "Supplier", "DO No", "Invoice No", "PO No", "Customer", "Terms", "Items", "Total", "OCR sure %", "Notes"];
+  const drows = docs.map(d => {
+    const t = d.totals.find(([k]) => /grand|^total$|nett?/.test(k)) || d.totals.find(([k]) => /sub/.test(k));
+    const sum = d.items.reduce((a, r) => a + (isNum(r.amount) ? +r.amount : isNum(r.qty) && isNum(r.unit_price) ? r.qty * r.unit_price : 0), 0);
+    return [cell(d.file), cell(d.fields.date, "date", fc(d, "date")), cell(d.fields.supplier, "", fc(d, "supplier")), cell(d.fields.do_no, "", fc(d, "do_no")),
+      cell(d.fields.invoice_no, "", fc(d, "invoice_no")), cell(d.fields.po_no, "", fc(d, "po_no")), cell(d.fields.bill_to, "", fc(d, "bill_to")),
+      cell(d.fields.terms, "", fc(d, "terms")), cell(d.items.length, "qty"), cell(t ? t[1] : d.items.length ? sum.toFixed(2) : "", "money"),
+      cell(d.valueConf ?? "", "qty"), cell(d.warnings.join(" "))];
+  });
+  XLSX.utils.book_append_sheet(wb, sheet(DH, drows, [22, 11, 30, 13, 13, 13, 34, 9, 6, 12, 10, 60]), "Documents");
+  return wb;
+}
 
 // ===== UI =====
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
@@ -678,7 +872,10 @@ async function addFiles(files) {
       const d = convert(pages, f.name);
       if (confs.length) {
         const c = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
-        d.warnings.unshift(`Read by OCR (confidence ${c}%). Check numbers against the original.`);
+        d.ocrConf = c;
+        d.warnings.unshift(d.valueConf != null
+          ? `Read by OCR: ${d.valueConf}% sure of the values taken out (${c}% for the whole page, where logos, stamps and handwriting count too).`
+          : `Read by OCR (${c}% sure). Check numbers against the original.`);
       }
       // what it would cost to read this file itself
       if (isPdf(f)) usedPdfSkill = true;
@@ -724,57 +921,186 @@ const baseName = () => docs.length === 1 ? docs[0].file.replace(/\.(pdf|png|jpe?
 
 $("drop").onclick = () => $("file").click();
 
-// ===== scan with camera =====
-// phones: the phone's own camera app (sharpest picture, autofocus, flash); the photo goes straight in.
-// computers: a live camera view; each capture keeps only the page inside the frame, Done reads them all.
+// ===== document scanner =====
+// Live camera view that outlines the page and captures it by itself when held steady; then the four
+// corners can be dragged into place, and the page is cut out and flattened (findPage / warpPage above).
+// Pages collect at the bottom; "Read pages" sends them to the converter like any picture.
 const scanName = n => { const d = new Date(), p = x => String(x).padStart(2, "0");
   return `scan-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${n ? "-" + n : ""}.jpg`; };
-let camStream = null, camShots = [];
-$("scan").onclick = () => {
-  const phone = matchMedia("(pointer: coarse)").matches;
-  if (phone || !navigator.mediaDevices?.getUserMedia) $("cam").click(); else openCam();
+const sc = { stream: null, timer: 0, pages: [], still: null, quad: null, last: null, steadySince: 0, drag: -1, busy: false };
+const DETECT = 360; // px on the long side for finding the page
+
+// where a w x h picture is drawn inside a box (scaled to fit, centred)
+const fit = (w, h, bw, bh) => { const k = Math.min(bw / w, bh / h); return { k, x: (bw - w * k) / 2, y: (bh - h * k) / 2 }; };
+function detectIn(src, w, h) { // src: video, image or canvas of w x h. Returns corners in its own pixels
+  const k = Math.min(1, DETECT / Math.max(w, h)), cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(h * k));
+  const cv = document.createElement("canvas"); cv.width = cw; cv.height = ch;
+  const cx = cv.getContext("2d", { willReadFrequently: true }); cx.drawImage(src, 0, 0, cw, ch);
+  const r = findPage(cx.getImageData(0, 0, cw, ch).data, cw, ch);
+  return { found: r.found, corners: r.corners.map(([x, y]) => [x / k, y / k]) };
+}
+function sizeCanvas(cv) {
+  const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return [g, r.width, r.height];
+}
+function drawQuad(g, q, f, color, dim, bw, bh) {
+  const P = q.map(([x, y]) => [f.x + x * f.k, f.y + y * f.k]);
+  if (dim) { g.fillStyle = "rgba(0,0,0,.5)"; g.beginPath(); g.rect(0, 0, bw, bh); g.moveTo(...P[0]); P.slice(1).forEach(p => g.lineTo(...p)); g.closePath(); g.fill("evenodd"); }
+  g.strokeStyle = color; g.lineWidth = 3; g.beginPath(); g.moveTo(...P[0]); P.slice(1).forEach(p => g.lineTo(...p)); g.closePath(); g.stroke();
+  return P;
+}
+const hint = t => $("sHint").textContent = t;
+
+async function openScanner() {
+  sc.pages = []; renderPages();
+  $("scanBox").hidden = false;
+  await startLive();
+}
+async function startLive() {
+  $("sLive").hidden = false; $("sAdj").hidden = true; $("sAdjust").hidden = true;
+  $("sv").hidden = false; $("sOverlay").hidden = false; $("sMsg").textContent = "";
+  sc.still = null; sc.last = null; sc.steadySince = 0;
+  if (!sc.stream) {
+    if (!navigator.mediaDevices?.getUserMedia) { noCamera("This page can't use the camera here (it needs https)."); return; }
+    try {
+      sc.stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
+    } catch (e) { noCamera("No camera, or the camera was not allowed."); return; }
+    $("sv").srcObject = sc.stream;
+  }
+  $("sShot").disabled = false;
+  hint("Hold the page in view, on a darker surface. It captures by itself when steady.");
+  clearInterval(sc.timer); sc.timer = setInterval(liveTick, 250);
+}
+function noCamera(why) {
+  $("sv").hidden = true; $("sOverlay").hidden = true; $("sShot").disabled = true;
+  $("sMsg").textContent = why + " Use Phone camera or From a photo.";
+  hint("");
+}
+function liveTick() {
+  const v = $("sv");
+  if ($("scanBox").hidden || sc.still || !v.videoWidth || sc.busy) return;
+  const r = detectIn(v, v.videoWidth, v.videoHeight);
+  const [g, bw, bh] = sizeCanvas($("sOverlay")), f = fit(v.videoWidth, v.videoHeight, bw, bh);
+  g.clearRect(0, 0, bw, bh);
+  if (!r.found) { sc.last = null; sc.steadySince = 0; hint("Looking for the page… put it on a darker surface, with all four corners in view."); return; }
+  // steady: no corner moved more than 1.5% of the picture since the last look
+  const diag = Math.hypot(v.videoWidth, v.videoHeight);
+  const moved = sc.last ? Math.max(...r.corners.map((c, i) => Math.hypot(c[0] - sc.last[i][0], c[1] - sc.last[i][1]))) : Infinity;
+  sc.last = r.corners;
+  if (moved < diag * 0.015) sc.steadySince ||= Date.now(); else sc.steadySince = 0;
+  const held = sc.steadySince ? Date.now() - sc.steadySince : 0;
+  drawQuad(g, r.corners, f, held > 400 ? "#3ccf6e" : "#FFC72C", false, bw, bh);
+  if ($("sAuto").checked) {
+    hint(held ? "Hold still…" : "Page found. Hold still to capture.");
+    if (held > 1200) capture();
+  } else hint("Page found. Tap Capture.");
+}
+async function capture() {
+  const v = $("sv"); if (!v.videoWidth || sc.busy) return;
+  sc.busy = true; hint("Capturing…");
+  let img = null;
+  try { // full-resolution still where the browser offers it (Chrome, Android), else the video frame
+    const track = sc.stream?.getVideoTracks()[0];
+    if (track && window.ImageCapture)
+      img = await Promise.race([new ImageCapture(track).takePhoto().then(b => createImageBitmap(b)), new Promise(r => setTimeout(() => r(null), 4000))]);
+  } catch (e) { img = null; }
+  const cv = document.createElement("canvas");
+  if (img) { cv.width = img.width; cv.height = img.height; cv.getContext("2d").drawImage(img, 0, 0); }
+  else { cv.width = v.videoWidth; cv.height = v.videoHeight; cv.getContext("2d").drawImage(v, 0, 0); }
+  sc.busy = false;
+  toAdjust(cv);
+}
+async function stillFromFile(f) {
+  const bmp = await createImageBitmap(f), k = Math.min(1, 4000 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement("canvas"); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
+  return cv;
+}
+function toAdjust(cv) {
+  clearInterval(sc.timer);
+  sc.still = cv;
+  const r = detectIn(cv, cv.width, cv.height);
+  sc.quad = r.corners;
+  $("sLive").hidden = true; $("sAdj").hidden = false; $("sv").hidden = true; $("sOverlay").hidden = true; $("sAdjust").hidden = false; $("sMsg").textContent = "";
+  hint(r.found ? "Drag the corners if they are not on the page's corners, then Keep page." : "Page edges not found: drag the four corners onto the page's corners.");
+  drawAdjust();
+}
+function drawAdjust() {
+  const cv = sc.still, [g, bw, bh] = sizeCanvas($("sAdjust")), f = fit(cv.width, cv.height, bw, bh);
+  g.clearRect(0, 0, bw, bh);
+  g.drawImage(cv, f.x, f.y, cv.width * f.k, cv.height * f.k);
+  const P = drawQuad(g, sc.quad, f, "#FFC72C", true, bw, bh);
+  for (const [x, y] of P) { g.beginPath(); g.arc(x, y, 13, 0, 7); g.fillStyle = "rgba(255,199,44,.35)"; g.fill(); g.lineWidth = 3; g.strokeStyle = "#FFC72C"; g.stroke(); }
+  sc.fit = f;
+}
+// dragging corners (mouse and touch)
+const adj = $("sAdjust");
+const toImg = e => { const r = adj.getBoundingClientRect(), f = sc.fit; return [(e.clientX - r.left - f.x) / f.k, (e.clientY - r.top - f.y) / f.k]; };
+adj.onpointerdown = e => {
+  if (!sc.still) return;
+  const [x, y] = toImg(e), d = sc.quad.map(([qx, qy]) => Math.hypot(qx - x, qy - y) * sc.fit.k);
+  const i = d.indexOf(Math.min(...d));
+  if (d[i] < 44) { sc.drag = i; adj.setPointerCapture(e.pointerId); }
 };
-$("cam").onchange = e => {
-  const f = e.target.files[0]; e.target.value = "";
-  if (f) addFiles([new File([f], scanName(), { type: f.type || "image/jpeg" })]);
+adj.onpointermove = e => {
+  if (sc.drag < 0) return;
+  const [x, y] = toImg(e);
+  sc.quad[sc.drag] = [Math.min(sc.still.width, Math.max(0, x)), Math.min(sc.still.height, Math.max(0, y))];
+  drawAdjust();
 };
-// the page frame: A4 shape, as big as fits in the picture
-function camRect(vw, vh) {
-  let h = vh * 0.94, w = h / 1.414;
-  if (w > vw * 0.94) { w = vw * 0.94; h = w * 1.414; }
-  return { x: (vw - w) / 2, y: (vh - h) / 2, w, h };
+adj.onpointerup = adj.onpointercancel = () => { sc.drag = -1; };
+window.addEventListener("resize", () => { if (!$("scanBox").hidden && sc.still) drawAdjust(); });
+
+function keepPage() {
+  const cv = sc.still, g = cv.getContext("2d");
+  hint("Flattening the page…");
+  const [W, H] = pageSize(sc.quad);
+  const out = document.createElement("canvas"); out.width = W; out.height = H;
+  const im = out.getContext("2d").createImageData(W, H);
+  im.data.set(warpPage(g.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height, sc.quad, W, H));
+  out.getContext("2d").putImageData(im, 0, 0);
+  sc.pages.push(out); renderPages();
+  if (sc.stream) startLive();
+  else { sc.still = null; $("sAdj").hidden = true; $("sAdjust").hidden = true; $("sLive").hidden = false; noCamera("Page kept."); }
 }
-async function openCam() {
-  try {
-    camStream = await navigator.mediaDevices.getUserMedia({ audio: false,
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
-  } catch (e) { $("cam").click(); return; } // no camera or not allowed: fall back to choosing a picture
-  const v = $("camVideo");
-  v.srcObject = camStream; camShots = []; $("camCount").textContent = "";
-  $("camBox").hidden = false;
-  v.onloadedmetadata = placeFrame;
+function renderPages() {
+  const box = $("sPages"); box.innerHTML = "";
+  sc.pages.forEach((cv, i) => {
+    const t = document.createElement("canvas"), k = 64 / cv.height; t.width = Math.max(1, Math.round(cv.width * k)); t.height = 64;
+    t.getContext("2d").drawImage(cv, 0, 0, t.width, t.height);
+    const d = document.createElement("div"); d.className = "pg";
+    const img = document.createElement("img"); img.src = t.toDataURL("image/jpeg", 0.7); img.alt = `Page ${i + 1}`;
+    const x = document.createElement("button"); x.textContent = "×"; x.title = "Remove this page";
+    x.onclick = () => { sc.pages.splice(i, 1); renderPages(); };
+    d.append(img, x); box.append(d);
+  });
+  const n = sc.pages.length;
+  $("sDone").disabled = !n; $("sDone").textContent = n ? `Read ${n} page${n > 1 ? "s" : ""}` : "Read pages";
 }
-function placeFrame() {
-  const v = $("camVideo"), r = camRect(v.videoWidth, v.videoHeight), f = $("camFrame").style;
-  f.left = r.x / v.videoWidth * 100 + "%"; f.top = r.y / v.videoHeight * 100 + "%";
-  f.width = r.w / v.videoWidth * 100 + "%"; f.height = r.h / v.videoHeight * 100 + "%";
+function closeScanner() {
+  clearInterval(sc.timer);
+  sc.stream?.getTracks().forEach(t => t.stop()); sc.stream = null; $("sv").srcObject = null;
+  sc.still = null; $("scanBox").hidden = true; $("sShot").disabled = false;
 }
-function closeCam() {
-  camStream?.getTracks().forEach(t => t.stop()); camStream = null;
-  $("camVideo").srcObject = null; $("camBox").hidden = true;
+async function finishScan() {
+  const pages = sc.pages; sc.pages = []; closeScanner();
+  const files = await Promise.all(pages.map((cv, i) => new Promise(r => cv.toBlob(b => r(new File([b], scanName(pages.length > 1 ? i + 1 : 0), { type: "image/jpeg" })), "image/jpeg", 0.92))));
+  addFiles(files);
 }
-$("camShot").onclick = () => {
-  const v = $("camVideo"); if (!v.videoWidth) return;
-  const r = camRect(v.videoWidth, v.videoHeight), cv = document.createElement("canvas");
-  cv.width = Math.round(r.w); cv.height = Math.round(r.h);
-  cv.getContext("2d").drawImage(v, r.x, r.y, r.w, r.h, 0, 0, cv.width, cv.height);
-  const n = camShots.length + 1;
-  cv.toBlob(b => { camShots.push(new File([b], scanName(n), { type: "image/jpeg" })); $("camCount").textContent = `${camShots.length} page${camShots.length > 1 ? "s" : ""} captured`; }, "image/jpeg", 0.95);
-  const fl = $("camFlash").style; fl.transition = "none"; fl.opacity = 0.8;
-  requestAnimationFrame(() => { fl.transition = "opacity .25s"; fl.opacity = 0; });
-};
-$("camDone").onclick = () => { const shots = camShots; camShots = []; closeCam(); if (shots.length) addFiles(shots); };
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("camBox").hidden) $("camDone").click(); });
+
+$("scan").onclick = openScanner;
+$("sShot").onclick = capture;
+$("sCamApp").onclick = () => $("cam").click();
+$("sPhoto").onclick = () => $("pick").click();
+$("cam").onchange = $("pick").onchange = async e => { const f = e.target.files[0]; e.target.value = ""; if (f) toAdjust(await stillFromFile(f)); };
+$("sRetake").onclick = () => sc.stream ? startLive() : $("cam").click();
+$("sReset").onclick = () => { const { width: w, height: h } = sc.still; sc.quad = [[0, 0], [w, 0], [w, h], [0, h]]; drawAdjust(); };
+$("sKeep").onclick = () => { hint("Flattening the page…"); setTimeout(keepPage, 30); };
+$("sDone").onclick = finishScan;
+$("sCancel").onclick = () => { if (!sc.pages.length || confirm(`Throw away ${sc.pages.length} scanned page(s)?`)) closeScanner(); };
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("scanBox").hidden) $("sCancel").click(); });
 $("file").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
 $("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
 $("drop").ondragleave = () => $("drop").classList.remove("over");
@@ -796,23 +1122,7 @@ $("dl").onclick = () => {
   // the BOM makes Excel read Malay/Chinese characters correctly in CSV
   save(new Blob([(fmt === "csv" ? "﻿" : "") + $("out").value], { type: "text/plain;charset=utf-8" }), `${baseName()}.${ext}`);
 };
-$("xlsx").onclick = () => {
-  const wb = XLSX.utils.book_new();
-  const fieldKeys = [...new Set(docs.flatMap(d => Object.keys(d.fields)))];
-  const totalKeys = [...new Set(docs.flatMap(d => d.totals.map(t => t[0])))];
-  const summary = [["file", ...fieldKeys, ...totalKeys], ...docs.map(d => [d.file, ...fieldKeys.map(k => d.fields[k] ?? ""),
-    ...totalKeys.map(k => { const t = d.totals.find(x => x[0] === k); return t ? +t[1] : ""; })])];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), "Summary");
-  const cols = [...new Set(docs.flatMap(d => d.columns))];
-  const numCols = ["qty", "unit_price", "amount"];
-  const items = [["file", "doc_no", ...cols]];
-  docs.forEach(d => d.items.forEach(r => items.push([d.file, d.fields.invoice_no || d.fields.do_no || "",
-    ...cols.map(c => numCols.includes(c) && r[c] !== "" && !isNaN(r[c]) ? +r[c] : (r[c] ?? ""))])));
-  const ws = XLSX.utils.aoa_to_sheet(items);
-  ws["!cols"] = items[0].map(h => ({ wch: h === "description" ? 45 : 14 }));
-  XLSX.utils.book_append_sheet(wb, ws, "Items");
-  XLSX.writeFile(wb, `${baseName()}.xlsx`);
-};
+$("xlsx").onclick = () => XLSX.writeFile(toXlsx(docs), `${baseName()}.xlsx`);
 $("clear").onclick = () => { docs = []; costTok = 0; usedPdfSkill = false; render(); };
 $("out").oninput = updateStats;
 </script>
