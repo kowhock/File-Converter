@@ -119,7 +119,7 @@ const SUM = /^(sub\s*-?\s*total|grand\s*total|total)\b/i;
 const TITLE = /invoice|delivery order|quotation|receipt/i;
 const COMPANY = /\b(sdn\.?\s*bhd|berhad|bhd|plt|enterprise|trading|pte\.?\s*ltd|ltd)\b/i;
 const LOW_CONF = 70; // OCR values less sure than this (%) are flagged for checking
-const OWN = /kow\s*hock/i; // our own company: the customer on every document, never the supplier
+const OWN = /\bk?ow\s*hock\b/i; // ("(OW HOCK" when the photo cuts off the K) // our own company: the customer on every document, never the supplier
 const JUNK =/^page\s*\d+(\s*(of|\/)\s*\d+)?$|^(terms|conditions|bank|account\s*no|e\.?\s*&\s*o\.?\s*e|this is a computer|computer generated|authori[sz]ed|signature|received by|thank you)/i;
 
 // 1. group raw text items into lines, and each line into chunks (cells)
@@ -231,9 +231,57 @@ function colFor(chunk, cols) {
 // stray marks OCR reads in front, and with common OCR slips in "SDN BHD" fixed
 function coName(t) {
   // "Ed> FUTT ..." -> "FUTT ..." (a logo read as text)
-  t = t.replace(/^(?:[^\p{L}\p{N}(]+|\S*[^\p{L}\p{N}\s&.,'()\-]\S*\s+)+/u, "").replace(/\bS[O0D]N\.?\s*B[HN]D\b/i, "SDN BHD").replace(/\s{2,}/g, " ");
+  t = t.replace(/^(?:[^\p{L}\p{N}(]+|\S*[^\p{L}\p{N}\s&.,'()\-]\S*\s+)+/u, "").replace(/\s*&\s*/g, " & ").replace(/\bS[O0D]N\.?\s*B[HN]D\b/i, "SDN BHD").replace(/\s{2,}/g, " ");
   const m = t.match(/^(.*?\b(?:sdn\.?\s*bhd|berhad|bhd|plt|enterprise|trading|pte\.?\s*ltd|ltd)\b\.?)/i);
   return (m ? m[1] : t).trim();
+}
+
+// Forms with a boxed header put the value under its label ("Invoice No." above "IV-75103").
+// A document number with no digit ("Lie", a misread "Date") is not one: look straight below the label.
+const UNDER = [["invoice_no", /invoice\s*no/i], ["do_no", /\b(?:d\s*\/?\s*o|delivery\s*order)\s*no/i], ["po_no", /\b(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*no/i]];
+function valuesBelowLabels(doc, lines, sure) {
+  for (const [k, re] of UNDER) {
+    if (doc.fields[k] && /\d/.test(doc.fields[k])) continue;
+    for (let i = 0; i < lines.length - 1; i++) {
+      const c = lines[i].chunks.find(c => re.test(c.text)); if (!c) continue;
+      // where the label sits inside its piece of text, and the piece of the next line under it
+      const at = c.text.search(re), x = c.x0 + (c.x1 - c.x0) * (at + 4) / c.text.length;
+      const below = lines.slice(i + 1, i + 3).flatMap(l => l.chunks).filter(b => b.x1 > x - c.h * 2 && b.x0 < x + c.h * 4)
+        .map(b => ({ b, v: b.text.replace(/^[^\w]+/, "").split(/\s+/)[0] })).find(o => /\d/.test(o.v) && !/^\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}$/.test(o.v));
+      if (below) { doc.fields[k] = below.v.replace(/[^\w\-\/#.]+$/, ""); doc.fieldConf[k] = sure(k, below.b.confs || []); break; }
+    }
+    if (doc.fields[k] && !/\d/.test(doc.fields[k])) delete doc.fields[k];
+  }
+}
+
+// No table header could be read (tiny or faint print): item rows are found by their shape instead,
+// a line of text with a quantity and its unit ("200.000 PCS") or a price at the right
+const UOM = "pcs?|pieces?|tins?|box(?:es)?|sets?|rolls?|units?|kgs?|m|mtrs?|meters?|bags?|ctns?|cartons?|pkts?|packets?|lots?|pairs?|nos|ea|doz|lengths?|lgth|bdls?|bundles?|sheets?|shts?|btls?|bottles?|tubes?|cans?|drums?|gal|ltrs?|l|pails?|coils?|rods?|bars?|lengths";
+const QTY_UOM = new RegExp(`^(\\d[\\d,]*(?:\\.\\d+)?)\\s*(${UOM})\\.?$`, "i");
+function headerlessItems(doc, pages) {
+  const money = t => /^\d[\d,]*\.\d{2}$/.test(t);
+  pages.forEach(page => {
+    for (const l of toLines(page.items)) {
+      if (/total|jumlah|sub\s*total/i.test(l.text)) continue;
+      const qi = l.chunks.findIndex(c => QTY_UOM.test(c.text));
+      const nums = l.chunks.filter(c => money(c.text));
+      const text = l.chunks.filter(c => /[A-Za-z]{2,}.*\s/.test(c.text) && !QTY_UOM.test(c.text));
+      if ((qi < 0 && !nums.length) || !text.length) continue;
+      const desc = text.reduce((a, b) => (b.text.length > a.text.length ? b : a));
+      const row = { description: desc.text }, rc = { description: desc.confs || [] };
+      const code = l.chunks.find(c => c.x1 <= desc.x0 && /^[A-Z0-9][\w\-.\/]{2,}$/i.test(c.text) && /\d|-/.test(c.text));
+      if (code) { row.code = code.text; rc.code = code.confs || []; }
+      if (qi >= 0) { const m = l.chunks[qi].text.match(QTY_UOM); row.qty = m[1]; row.uom = m[2].toUpperCase(); rc.qty = rc.uom = l.chunks[qi].confs || []; }
+      const right = nums.filter(c => c.x0 > desc.x1);
+      if (right.length >= 2) { row.unit_price = right[right.length - 2].text; row.amount = right[right.length - 1].text; rc.unit_price = right[right.length - 2].confs || []; rc.amount = right[right.length - 1].confs || []; }
+      else if (right.length === 1 && row.qty) { row.amount = right[0].text; rc.amount = right[0].confs || []; }
+      else if (!row.qty) continue;
+      doc.items.push(row); doc.itemConf.push(rc);
+    }
+  });
+  if (!doc.items.length) return;
+  // values are cleaned, columns chosen and checks run by convert() afterwards, as for any table
+  doc.warnings.push("The item table's column headings could not be read, so item rows were picked out by their shape. Check them.");
 }
 
 // OCR often drops a thin "/" or "." in a blurry picture: 1/2" comes out 12", 8.50 comes out 850.
@@ -352,7 +400,7 @@ function convert(pages, fileName = "") {
     if (own >= 0 && own !== false) {
       const first = head[own].chunks.find(c => OWN.test(c.text)), next = head[own + 1]?.chunks[0];
       const two = next && COMPANY.test(next.text) && !next.text.includes(":") && Math.abs(next.x0 - first.x0) < first.h * 2;
-      unlabelledCustomer = coName(first.text + (two && !COMPANY.test(first.text) ? " " + next.text : ""));
+      unlabelledCustomer = coName(first.text + (two && !COMPANY.test(first.text) ? " " + next.text : "")).replace(/^\W*k?ow\s*hock/i, "KOW HOCK");
       unlabelledConf = sure("bill_to", lo(first.confs, two ? next.confs : []));
     }
   }
@@ -425,6 +473,8 @@ function convert(pages, fileName = "") {
   });
 
   if (!doc.fields.date && firstDate && /^\d{4}-\d{2}-\d{2}$/.test(firstDate[0])) { doc.fields.date = firstDate[0]; doc.fieldConf.date = firstDate[1]; }
+  if (p1.length) valuesBelowLabels(doc, toLines(p1), sure);
+  if (!doc.items.length) headerlessItems(doc, pages);
   // a labelled customer always wins over the guess
   const guessed = !doc.fields.bill_to && !!unlabelledCustomer;
   if (guessed) { doc.fields.bill_to = unlabelledCustomer; doc.fieldConf.bill_to = unlabelledConf; }
@@ -468,6 +518,13 @@ function convert(pages, fileName = "") {
   if (sub && doc.items.every(r => isNum(r.amount))) {
     const s = doc.items.reduce((a, r) => a + +r.amount, 0);
     if (Math.abs(s - sub[1]) > 0.05) doc.warnings.push(`Items add up to ${s.toFixed(2)}, but subtotal says ${sub[1]}. Some rows may be missing.`);
+  }
+  // "Total Qty: 440 PCS" printed on the document: the items' quantities should add up to it
+  const tt = doc.totals.find(([k]) => /total_?qty|total_?quantity/.test(k));
+  const tq = tt ? [0, tt[1]] : doc.text.join(" ").match(/total\s*(?:qty|quantity)\W*(\d[\d,]*(?:\.\d+)?)/i);
+  if (tq && doc.items.length && doc.items.every(r => isNum(r.qty))) {
+    const q = doc.items.reduce((a, r) => a + +r.qty, 0);
+    if (Math.abs(q - +num(tq[1])) > 0.001) doc.warnings.push(`Item quantities add up to ${q}, but the document's Total Qty is ${num(tq[1])}. A row may be missing or misread.`);
   }
   if (!doc.items.length && !doc.warnings.length) doc.warnings.push("No item table found, so the output is cleaned plain text.");
   if (p1.length) {
