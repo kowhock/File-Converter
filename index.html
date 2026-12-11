@@ -50,6 +50,7 @@
   .srow[hidden] { display:none; }
   .srow label { font-size:14px; display:flex; align-items:center; gap:6px; }
   #sShot { padding:12px 28px; font-size:16px; border-radius:999px; }
+  #scanBox .seg button { padding:6px 12px; }
   #sPages { display:flex; gap:8px; overflow-x:auto; padding:0 12px; min-height:0; }
   #sPages .pg { position:relative; flex:none; }
   #sPages img { height:64px; display:block; border-radius:4px; border:1px solid #444; }
@@ -72,6 +73,7 @@
     <div class="srow" id="sLive">
       <button class="btn primary" id="sShot">Capture</button>
       <label><input type="checkbox" id="sAuto" checked> Auto capture</label>
+      <button class="btn" id="sTorch" hidden>Light</button>
       <button class="btn" id="sCamApp">Phone camera</button>
       <button class="btn" id="sPhoto">From a photo</button>
     </div>
@@ -80,13 +82,14 @@
       <button class="btn" id="sReset">Use whole picture</button>
       <button class="btn primary" id="sKeep">Keep page</button>
     </div>
+    <div class="srow"><span>Look:</span><div class="seg" id="sLook"><button data-m="clean" class="on">Clean</button><button data-m="grey">Grey</button><button data-m="bw">B&amp;W</button><button data-m="original">Original</button></div></div>
     <div id="sPages"></div>
-    <div class="srow"><button class="btn" id="sCancel">Cancel</button><button class="btn primary" id="sDone" disabled>Read pages</button></div>
+    <div class="srow"><button class="btn" id="sCancel">Cancel</button><button class="btn" id="sPdf" disabled>Save PDF</button><button class="btn primary" id="sDone" disabled>Read pages</button></div>
   </div>
 
   <div class="bar">
     <div class="seg" id="fmt">
-      <button data-f="csv" class="on">CSV</button><button data-f="txt">TXT</button><button data-f="md">Markdown</button><button data-f="layout">Layout</button>
+      <button data-f="layout" class="on">Layout</button><button data-f="csv">CSV</button><button data-f="txt">TXT</button><button data-f="md">Markdown</button>
     </div>
     <span class="spacer"></span>
     <button class="btn primary" id="copy" disabled>Copy</button>
@@ -241,13 +244,17 @@ function coName(t) {
 const UNDER = [["invoice_no", /invoice\s*no/i], ["do_no", /\b(?:d\s*\/?\s*o|delivery\s*order)\s*no/i], ["po_no", /\b(?:p\s*\/?\s*o|purchase\s*order|your\s*order)\s*no/i]];
 function valuesBelowLabels(doc, lines, sure) {
   for (const [k, re] of UNDER) {
-    if (doc.fields[k] && /\d/.test(doc.fields[k])) continue;
+    const pageOf = v => /^[\dil|]+\s*of\s*[\dil|]+$/i.test(v); // "1 of 1" from a Page No box next to the label
+    if (doc.fields[k] && /\d/.test(doc.fields[k]) && !pageOf(doc.fields[k])) continue;
+    if (doc.fields[k] && pageOf(doc.fields[k])) delete doc.fields[k];
     for (let i = 0; i < lines.length - 1; i++) {
       const c = lines[i].chunks.find(c => re.test(c.text)); if (!c) continue;
       // where the label sits inside its piece of text, and the piece of the next line under it
       const at = c.text.search(re), x = c.x0 + (c.x1 - c.x0) * (at + 4) / c.text.length;
       const below = lines.slice(i + 1, i + 3).flatMap(l => l.chunks).filter(b => b.x1 > x - c.h * 2 && b.x0 < x + c.h * 4)
-        .map(b => ({ b, v: b.text.replace(/^[^\w]+/, "").split(/\s+/)[0] })).find(o => /\d/.test(o.v) && !/^\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}$/.test(o.v));
+        .map(b => ({ b, v: b.text.replace(/^[^\w]+/, "").split(/\s+/)[0] }))
+        .filter(o => /\d/.test(o.v) && !/^\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}$/.test(o.v) && !pageOf(o.v))
+        .sort((p, q) => Math.abs((p.b.x0 + p.b.x1) / 2 - x) - Math.abs((q.b.x0 + q.b.x1) / 2 - x))[0]; // nearest under the label, not "1 of 1"
       if (below) { doc.fields[k] = below.v.replace(/[^\w\-\/#.]+$/, ""); doc.fieldConf[k] = sure(k, below.b.confs || []); break; }
     }
     if (doc.fields[k] && !/\d/.test(doc.fields[k])) delete doc.fields[k];
@@ -723,6 +730,120 @@ function warpPage(px, w, h, q, W, H) {
   return out;
 }
 
+// make a flattened page look scanned (px = RGBA, w x h). mode:
+//   "clean": shadows and coloured light removed (paper pure white), ink darker, edges sharpened; colours kept
+//   "grey":  the same in greyscale        "bw": black and white        "original": unchanged
+// The paper colour is found in blocks: the brightest of each block (larger than a letter, so it is the paper),
+// spread a block further so a logo or a dark box is not mistaken for paper, then blended between blocks.
+function enhancePage(px, w, h, mode = "clean") {
+  if (mode === "original") return px;
+  const B = Math.max(12, Math.round(Math.max(w, h) / 45)), gw = Math.ceil(w / B), gh = Math.ceil(h / B), G = gw * gh;
+  const mx = [new Float32Array(G), new Float32Array(G), new Float32Array(G)];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const k = ((y / B) | 0) * gw + ((x / B) | 0), i = (y * w + x) * 4;
+    for (let c = 0; c < 3; c++) if (px[i + c] > mx[c][k]) mx[c][k] = px[i + c];
+  }
+  const bg = mx.map(m => { // brightest of the 3x3 blocks around, then the mean of the 3x3 around (smooth)
+    const a = new Float32Array(G), b = new Float32Array(G);
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let v = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < gh && xx >= 0 && xx < gw) v = Math.max(v, m[yy * gw + xx]); }
+      a[y * gw + x] = v;
+    }
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let v = 0, n = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const yy = y + dy, xx = x + dx; if (yy >= 0 && yy < gh && xx >= 0 && xx < gw) { v += a[yy * gw + xx]; n++; } }
+      b[y * gw + x] = Math.max(40, v / n);
+    }
+    return b;
+  });
+  const out = new Uint8ClampedArray(w * h * 4), grey = mode !== "clean";
+  const ix = Array.from({ length: w }, (_, x) => { const f = Math.min(gw - 1, Math.max(0, x / B - 0.5)), a = f | 0; return [a, Math.min(gw - 1, a + 1), f - a]; });
+  const curve = new Uint8ClampedArray(256); // paper white, ink darker
+  for (let v = 0; v < 256; v++) curve[v] = v > 238 ? 255 : 255 * Math.pow(v / 238, 1.7);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.min(gh - 1, Math.max(0, y / B - 0.5)), y0 = (fy | 0) * gw, y1 = Math.min(gh - 1, (fy | 0) + 1) * gw, ty = fy - (fy | 0);
+    for (let x = 0; x < w; x++) {
+      const [x0, x1, tx] = ix[x], i = (y * w + x) * 4, v = [0, 0, 0];
+      for (let c = 0; c < 3; c++) {
+        const b = bg[c], p = (b[y0 + x0] * (1 - tx) + b[y0 + x1] * tx) * (1 - ty) + (b[y1 + x0] * (1 - tx) + b[y1 + x1] * tx) * ty;
+        v[c] = Math.min(255, px[i + c] / p * 255);
+      }
+      if (grey) v[0] = v[1] = v[2] = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+      out[i] = curve[v[0] | 0]; out[i + 1] = curve[v[1] | 0]; out[i + 2] = curve[v[2] | 0]; out[i + 3] = 255;
+    }
+  }
+  // sharpen: add back the difference from a 3x3 blur
+  const src = out.slice(), w4 = w * 4;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w4 + x * 4;
+    for (let c = 0; c < 3; c++) {
+      const j = i + c, m = (src[j - w4 - 4] + src[j - w4] + src[j - w4 + 4] + src[j - 4] + src[j] + src[j + 4] + src[j + w4 - 4] + src[j + w4] + src[j + w4 + 4]) / 9;
+      out[j] = src[j] + 0.8 * (src[j] - m);
+    }
+  }
+  if (mode === "bw") for (let i = 0; i < out.length; i += 4) out[i] = out[i + 1] = out[i + 2] = out[i] < 150 ? 0 : 255;
+  return out;
+}
+
+// averaging frames of a steady camera: each frame is shifted onto the first by the offset where they match
+// best, searched coarse then fine on the most detailed part of the first frame (blank paper can't be matched),
+// then all are averaged
+function frameStack(first, w, h) {
+  const sum = new Uint16Array(w * h * 3), S = 24 + 4, R = Math.max(16, Math.min(160, w >> 4, h >> 4));
+  // window with the most edges, away from the borders
+  let cx = w >> 1, cy = h >> 1, most = -1;
+  for (let ty = R + S; ty < h - R - S; ty += R) for (let tx = R + S; tx < w - R - S; tx += R) {
+    let e = 0;
+    for (let y = ty - R; y < ty + R; y += 4) for (let x = tx - R; x < tx + R; x += 4) { const i = (y * w + x) * 4 + 1; e += Math.abs(first[i] - first[i + 4]) + Math.abs(first[i] - first[i + w * 4]); }
+    if (e > most) { most = e; cx = tx; cy = ty; }
+  }
+  const sad = (b, dx, dy, step) => { let s = 0; for (let y = cy - R; y < cy + R; y += step) for (let x = cx - R; x < cx + R; x += step) s += Math.abs(first[(y * w + x) * 4 + 1] - b[((y + dy) * w + x + dx) * 4 + 1]); return s; };
+  let n = 0;
+  const add = f => {
+    let bx = 0, by = 0;
+    if (n) {
+      let best = Infinity;
+      for (let dy = -24; dy <= 24; dy += 4) for (let dx = -24; dx <= 24; dx += 4) { const s = sad(f, dx, dy, 4); if (s < best) { best = s; bx = dx; by = dy; } }
+      const x0 = bx, y0 = by; best = Infinity;
+      for (let dy = y0 - 3; dy <= y0 + 3; dy++) for (let dx = x0 - 3; dx <= x0 + 3; dx++) { const s = sad(f, dx, dy, 1); if (s < best) { best = s; bx = dx; by = dy; } }
+    }
+    const xa = Math.max(0, -bx), xb = Math.min(w, w - bx);
+    for (let y = 0; y < h; y++) {
+      const sy = Math.min(h - 1, Math.max(0, y + by)) * w, row = y * w;
+      for (let x = 0; x < w; x++) {
+        const sx = x < xa ? 0 : x >= xb ? w - 1 : x + bx, i = (sy + sx) * 4, o = (row + x) * 3;
+        sum[o] += f[i]; sum[o + 1] += f[i + 1]; sum[o + 2] += f[i + 2];
+      }
+    }
+    n++;
+    return [bx, by];
+  };
+  add(first);
+  return { add, result: () => { const out = new Uint8ClampedArray(w * h * 4); for (let i = 0, o = 0; o < sum.length; i += 4, o += 3) { out[i] = sum[o] / n; out[i + 1] = sum[o + 1] / n; out[i + 2] = sum[o + 2] / n; out[i + 3] = 255; } return out; } };
+}
+
+// a PDF of scanned pages: pages = [{ jpeg: Uint8Array, w, h }], each drawn across an A4-wide page
+function buildPdf(pages) {
+  const enc = new TextEncoder(), parts = [], offs = [];
+  let len = 0;
+  const add = x => { const b = typeof x === "string" ? enc.encode(x) : x; parts.push(b); len += b.length; };
+  const obj = (n, body) => { offs[n] = len; add(`${n} 0 obj\n`); body(); add("\nendobj\n"); };
+  const N = pages.length, total = 3 + 3 * N; // 1 catalog, 2 page list, then per page: page, drawing, picture
+  add("%PDF-1.4\n%âãÏÓ\n");
+  obj(1, () => add("<< /Type /Catalog /Pages 2 0 R >>"));
+  obj(2, () => add(`<< /Type /Pages /Count ${N} /Kids [${pages.map((_, i) => `${3 + 3 * i} 0 R`).join(" ")}] >>`));
+  pages.forEach((p, i) => {
+    const W = 595.28, H = +(W * p.h / p.w).toFixed(2), o = 3 + 3 * i, draw = `q ${W} 0 0 ${H} 0 0 cm /Im${i} Do Q`;
+    obj(o, () => add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im${i} ${o + 2} 0 R >> >> /Contents ${o + 1} 0 R >>`));
+    obj(o + 1, () => add(`<< /Length ${draw.length} >>\nstream\n${draw}\nendstream`));
+    obj(o + 2, () => { add(`<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`); add(p.jpeg); add("\nendstream"); });
+  });
+  const xref = len;
+  add(`xref\n0 ${total}\n0000000000 65535 f \n` + offs.slice(1, total).map(o => String(o).padStart(10, "0") + " 00000 n \n").join(""));
+  add(`trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  const out = new Uint8Array(len); let at = 0; for (const b of parts) { out.set(b, at); at += b.length; }
+  return out;
+}
+
 // ===== output formats =====
 // one page as plain text, with every piece of text in about the same place as on the page
 function pageLayout(items) {
@@ -876,7 +997,7 @@ function toXlsx(docs) {
 // ===== UI =====
 pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 const $ = id => document.getElementById(id);
-let docs = [], fmt = "csv", costTok = 0, usedPdfSkill = false;
+let docs = [], fmt = "layout", costTok = 0, usedPdfSkill = false;
 const SKILL_TOK = 5000, PER_FILE_TOK = 600, IMG_TOK = 1600;
 
 let ocrWorker = null, ocrLabel = "";
@@ -1044,7 +1165,9 @@ $("drop").onclick = () => $("file").click();
 // Pages collect at the bottom; "Read pages" sends them to the converter like any picture.
 const scanName = n => { const d = new Date(), p = x => String(x).padStart(2, "0");
   return `scan-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${n ? "-" + n : ""}.jpg`; };
-const sc = { stream: null, timer: 0, pages: [], still: null, quad: null, last: null, steadySince: 0, drag: -1, busy: false };
+// pages: [{ flat, view }]: flat = flattened page as captured (what OCR reads: the look's extra contrast can erase a thin "/"),
+// view = flat in the chosen look (what is shown and saved as PDF)
+const sc = { stream: null, timer: 0, pages: [], still: null, quad: null, last: null, steadySince: 0, drag: -1, busy: false, look: "clean", torch: false };
 const DETECT = 360; // px on the long side for finding the page
 
 // where a w x h picture is drawn inside a box (scaled to fit, centred)
@@ -1093,9 +1216,17 @@ async function startLive() {
         video: { facingMode: { ideal: "environment" }, width: { ideal: 3840 }, height: { ideal: 2160 } } });
     } catch (e) { noCamera("No camera, or the camera was not allowed."); return; }
     $("sv").srcObject = sc.stream;
+    const track = sc.stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
+    // keep refocusing as the phone moves; offer the phone's light where it has one
+    if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+    $("sTorch").hidden = !caps.torch;
+    await new Promise(r => $("sv").videoWidth ? r() : $("sv").addEventListener("loadedmetadata", r, { once: true }));
   }
   $("sShot").disabled = false;
-  hint("Hold the page in view, on a darker surface. It captures by itself when steady.");
+  const v = $("sv"), small = Math.max(v.videoWidth, v.videoHeight) < 3000 && !window.ImageCapture;
+  hint(small
+    ? `Live camera gives ${v.videoWidth}×${v.videoHeight}. For the most detail (like the iPhone's own scanner) tap Phone camera: full-resolution photo, then the same cropping and cleaning.`
+    : "Hold the page in view, on a darker surface. It captures by itself when steady.");
   clearInterval(sc.timer); sc.timer = setInterval(liveTick, 250);
 }
 function noCamera(why) {
@@ -1134,14 +1265,24 @@ async function capture() {
     if (track && window.ImageCapture)
       img = await Promise.race([new ImageCapture(track).takePhoto().then(b => createImageBitmap(b)), new Promise(r => setTimeout(() => r(null), 4000))]);
   } catch (e) { img = null; }
-  const cv = document.createElement("canvas");
-  if (img) { cv.width = img.width; cv.height = img.height; cv.getContext("2d").drawImage(img, 0, 0); }
-  else { cv.width = v.videoWidth; cv.height = v.videoHeight; cv.getContext("2d").drawImage(v, 0, 0); }
+  let cv;
+  if (img) { cv = document.createElement("canvas"); cv.width = img.width; cv.height = img.height; cv.getContext("2d").drawImage(img, 0, 0); }
+  else cv = await burst(v, 4);
   sc.busy = false;
   toAdjust(cv);
 }
+// several video frames, lined up and averaged: much less grain than one frame (video frames are noisy,
+// especially indoors). Frames are added one at a time, so only two are held in memory.
+async function burst(v, n) {
+  const w = v.videoWidth, h = v.videoHeight, cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const g = cv.getContext("2d", { willReadFrequently: true }), grab = () => { g.drawImage(v, 0, 0); return g.getImageData(0, 0, w, h).data; };
+  const st = frameStack(grab(), w, h);
+  for (let k = 1; k < n; k++) { await new Promise(r => setTimeout(r, 70)); st.add(grab()); }
+  const im = g.createImageData(w, h); im.data.set(st.result()); g.putImageData(im, 0, 0);
+  return cv;
+}
 async function stillFromFile(f) {
-  const bmp = await createImageBitmap(f), k = Math.min(1, 4000 / Math.max(bmp.width, bmp.height));
+  const bmp = await createImageBitmap(f), k = Math.min(1, 4200 / Math.max(bmp.width, bmp.height));
   const cv = document.createElement("canvas"); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
   cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
   return cv;
@@ -1191,13 +1332,21 @@ function keepPage() {
   const im = out.getContext("2d").createImageData(W, H);
   im.data.set(warpPage(g.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height, sc.quad, W, H));
   out.getContext("2d").putImageData(im, 0, 0);
-  sc.pages.push(out); renderPages();
+  sc.pages.push({ flat: out, view: lookOf(out, sc.look) }); renderPages();
   if (sc.stream) startLive();
   else { sc.still = null; $("sAdj").hidden = true; $("sAdjust").hidden = true; $("sLive").hidden = false; noCamera("Page kept."); }
 }
+function lookOf(flat, mode) {
+  if (mode === "original") return flat;
+  const W = flat.width, H = flat.height, out = document.createElement("canvas"); out.width = W; out.height = H;
+  const im = out.getContext("2d").createImageData(W, H);
+  im.data.set(enhancePage(flat.getContext("2d").getImageData(0, 0, W, H).data, W, H, mode));
+  out.getContext("2d").putImageData(im, 0, 0);
+  return out;
+}
 function renderPages() {
   const box = $("sPages"); box.innerHTML = "";
-  sc.pages.forEach((cv, i) => {
+  sc.pages.forEach(({ view: cv }, i) => {
     const t = document.createElement("canvas"), k = 64 / cv.height; t.width = Math.max(1, Math.round(cv.width * k)); t.height = 64;
     t.getContext("2d").drawImage(cv, 0, 0, t.width, t.height);
     const d = document.createElement("div"); d.className = "pg";
@@ -1208,15 +1357,16 @@ function renderPages() {
   });
   const n = sc.pages.length;
   $("sDone").disabled = !n; $("sDone").textContent = n ? `Read ${n} page${n > 1 ? "s" : ""}` : "Read pages";
+  $("sPdf").disabled = !n;
 }
 function closeScanner() {
-  clearInterval(sc.timer);
+  clearInterval(sc.timer); sc.torch = false; $("sTorch").classList.remove("primary");
   sc.stream?.getTracks().forEach(t => t.stop()); sc.stream = null; $("sv").srcObject = null;
   sc.still = null; $("scanBox").hidden = true; $("sShot").disabled = false;
 }
 async function finishScan() {
   const pages = sc.pages; sc.pages = []; closeScanner();
-  const files = await Promise.all(pages.map((cv, i) => new Promise(r => cv.toBlob(b => r(new File([b], scanName(pages.length > 1 ? i + 1 : 0), { type: "image/jpeg" })), "image/jpeg", 0.92))));
+  const files = await Promise.all(pages.map(({ flat: cv }, i) => new Promise(r => cv.toBlob(b => r(new File([b], scanName(pages.length > 1 ? i + 1 : 0), { type: "image/jpeg" })), "image/jpeg", 0.92))));
   addFiles(files);
 }
 
@@ -1229,6 +1379,23 @@ $("sRetake").onclick = () => sc.stream ? startLive() : $("cam").click();
 $("sReset").onclick = () => { const { width: w, height: h } = sc.still; sc.quad = [[0, 0], [w, 0], [w, h], [0, h]]; drawAdjust(); };
 $("sKeep").onclick = () => { hint("Flattening the page…"); setTimeout(keepPage, 30); };
 $("sDone").onclick = finishScan;
+$("sLook").onclick = e => {
+  const b = e.target.closest("button"); if (!b || b.dataset.m === sc.look) return;
+  sc.look = b.dataset.m; [...$("sLook").children].forEach(x => x.classList.toggle("on", x === b));
+  if (!sc.pages.length) return;
+  hint("Applying the look…");
+  setTimeout(() => { sc.pages.forEach(p => p.view = lookOf(p.flat, sc.look)); renderPages(); hint(""); }, 30);
+};
+$("sPdf").onclick = async () => {
+  const pages = await Promise.all(sc.pages.map(({ view: cv }) => new Promise(r => cv.toBlob(async b => r({ jpeg: new Uint8Array(await b.arrayBuffer()), w: cv.width, h: cv.height }), "image/jpeg", 0.9))));
+  save(new Blob([buildPdf(pages)], { type: "application/pdf" }), scanName().replace(/\.jpg$/, ".pdf"));
+};
+$("sTorch").onclick = () => {
+  const t = sc.stream?.getVideoTracks()[0]; if (!t) return;
+  sc.torch = !sc.torch;
+  t.applyConstraints({ advanced: [{ torch: sc.torch }] }).catch(() => {});
+  $("sTorch").classList.toggle("primary", sc.torch);
+};
 $("sCancel").onclick = () => { if (!sc.pages.length || confirm(`Throw away ${sc.pages.length} scanned page(s)?`)) closeScanner(); };
 document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("scanBox").hidden) $("sCancel").click(); });
 $("file").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
