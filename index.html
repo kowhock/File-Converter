@@ -479,10 +479,21 @@ function cleanForOcr(px, w, h) {
     }
   }
   // remove runs (even pale ones) longer than L, across and down, measured on the page before removal.
-  // Only thin runs: a filled bar (white text on a dark header row) is thick and is kept.
+  // Only thin runs: at most points along it the ink across it must be at most T px thick. A table line is
+  // a few px thick; a row of blurry text (whose letters touch) is as thick as the letters, so it is kept,
+  // and so is a filled bar (white text on a dark header row).
   const L = Math.max(40, Math.round(w / 45)), T = Math.max(6, Math.round(w / 250)), ink = new Uint8Array(n);
   for (let i = 0; i < n; i++) ink[i] = out[i] < 215 ? 1 : 0;
-  const thin = (at, step) => { let k = 0; for (const d of [-T, T]) for (const f of [0.2, 0.5, 0.8]) k += ink[at(f) + d * step] || 0; return k <= 2; };
+  const thin = (at, step) => {
+    let ok = 0;
+    for (let f = 0.05; f < 1; f += 0.1) {
+      const i = at(f); let t = 1;
+      for (let d = 1; d <= T && ink[i - d * step]; d++) t++;
+      for (let d = 1; d <= T && ink[i + d * step]; d++) t++;
+      if (t <= T) ok++;
+    }
+    return ok >= 8; // 8 of the 10 points
+  };
   const G = Math.max(2, Math.round(w / 800)); // photographed lines are broken: bridge gaps up to G px
   for (let y = T; y < h - T; y++) for (let x = 0; x < w;) {
     if (!ink[y * w + x]) { x++; continue; }
