@@ -291,6 +291,210 @@ function headerlessItems(doc, pages) {
   doc.warnings.push("The item table's column headings could not be read, so item rows were picked out by their shape. Check them.");
 }
 
+// ===== plain tables (lists, not invoices) =====
+// A list such as a customer or bad-debt list: a row of column headings (DEBTOR | NAME | AMOUNT | ADDRESS | CONTACT),
+// records that take several lines (two address lines, two phone numbers, a year under the amount), and group names
+// on a line of their own (an area, a salesman) that apply to the records under them. A record starts where its
+// first column has text; lines with the first column empty carry on the record above.
+const MONEY = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}$/;
+const YEAR = /^(?:19|20)\d{2}(?:\.0{1,2})?$/;
+const median = a => { a = a.filter(v => v != null).sort((x, y) => x - y); return a.length ? a[a.length >> 1] : undefined; };
+
+// a heading row: 3 or more separate pieces of short text with no digits ("CONTACT NUMBER" is one piece), at least
+// 2 of them words that name a column. (A letterhead line "SDN BHD   TAMAN NUSA BESTARI   DATE" is not a heading.)
+const HEADING = /\b(no|bil|code|kod|debtor|creditor|customer|supplier|name|nama|amount|amt|jumlah|total|balance|baki|address|alamat|contact|phone|tel|mobile|hp|email|date|tarikh|year|tahun|desc|description|particulars?|item|qty|quantity|price|rate|unit|uom|ref|invoice|inv|doc|account|acc|a\/c|ic|nric|remarks?|catatan|notes?|status|due|days|overdue|outstanding|area|salesman|agent|person|pic|term|terms|type|category|group|branch|cheque|bank|paid|payment|deposit|credit|debit)\b/i;
+function headingCols(l) {
+  const cs = l.chunks.map(c => ({ name: c.text.replace(/^[^\p{L}]+|[^\p{L}.]+$/gu, "").replace(/\.$/, ""), x0: c.x0, x1: c.x1, c: (c.x0 + c.x1) / 2 }))
+    .filter(c => c.name.length >= 2);
+  return cs.length >= 3 && cs.every(c => /^\p{L}[\p{L}.&\/ ]*$/u.test(c.name) && c.name.split(/\s+/).length <= 3) &&
+    cs.filter(c => HEADING.test(c.name)).length >= 2 ? cs : null;
+}
+
+// where one column ends and the next starts: the widest blank strip (no word in any row) between their headings'
+// centres. Headings are centred over their column, its text is often left-aligned, so the halfway point is not used.
+function columnEdges(cols, ws) {
+  const edges = [];
+  for (let k = 0; k + 1 < cols.length; k++) {
+    const a = cols[k].c, b = cols[k + 1].c;
+    const iv = ws.map(i => [Math.max(a, i.x), Math.min(b, i.x + i.w)]).filter(([p, q]) => q > p).sort((p, q) => p[0] - q[0]);
+    let at = a, gap = null;
+    for (const [p, q] of iv) { if (p > at && (!gap || p - at > gap[1] - gap[0])) gap = [at, p]; at = Math.max(at, q); }
+    if (b > at && (!gap || b - at > gap[1] - gap[0])) gap = [at, b];
+    edges.push(gap ? (gap[0] + gap[1]) / 2 : (a + b) / 2);
+  }
+  // text well to the right of the last column (handwritten notes beside the table) is kept apart
+  const last = cols[cols.length - 1], h = median(ws.map(i => i.h)) || 10;
+  const right = ws.filter(i => i.x + i.w / 2 > last.c).map(i => [i.x, i.x + i.w]).sort((p, q) => p[0] - q[0]);
+  let at = last.c, notesAt = null;
+  for (const [p, q] of right) { if (p - at > h * 2.5 && p > last.x1) { notesAt = p; break; } at = Math.max(at, q); }
+  return { edges, notesAt };
+}
+
+// a tick, a circle drawn round a figure or a table line read as text: no letter or digit, or one or two
+// characters OCR was unsure of ("XN", "9 XK") standing apart from real text. Real short words ("LI", "YI") are
+// read surely, and an unsure piece of digits right next to real text ("3000/8 17") is part of it; an unsure
+// letter next to text ("N NO.1-01") is the edge of a pen circle.
+const short = it => it.str.replace(/[^\p{L}\p{N}]/gu, "").length <= 2;
+const real = (it, line) => /[\p{L}\p{N}&]/u.test(it.str) && !(it.conf != null && it.conf < 75 && short(it) &&
+  !(/\d/.test(it.str) && line.some(o => o !== it && !(short(o) && (o.conf ?? 100) < 75) && Math.max(o.x - (it.x + it.w), it.x - (o.x + o.w)) < it.h)));
+
+// Codes in one column share a shape ("3000/S33": 4 digits, slash, letter, 2 digits). One that OCR misread
+// ("13000/M09" with the table line read as 1, "3000/8 17" with S read as 8) is put back into that shape where
+// only one fix fits; the cell is then flagged with what was read.
+const AS_DIGIT = { O: "0", o: "0", D: "0", Q: "0", I: "1", l: "1", L: "1", "|": "1", i: "1", Z: "2", z: "2", S: "5", s: "5", B: "8", G: "6" };
+const AS_LETTER = { 0: "ODQ", 1: "IL", 2: "Z", 4: "A", 5: "S", 6: "G", 8: "BS" };
+function fixCodes(vals) {
+  const shape = v => v.replace(/\d/g, "9").replace(/\p{L}/gu, "A");
+  const have = vals.filter(v => v && !v.includes("\n"));
+  if (have.length < 3) return null;
+  const count = new Map(); for (const v of have) count.set(shape(v), (count.get(shape(v)) || 0) + 1);
+  const [top, n] = [...count].sort((a, b) => b[1] - a[1])[0];
+  if (n < have.length * 0.6 || !/9/.test(top) || !/A/.test(top)) return null;
+  const good = have.filter(v => shape(v) === top);
+  const fit = s => {
+    if (s.length !== top.length) return null;
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const want = top[i], ch = s[i];
+      if (shape(ch) === want) out += ch;
+      else if (want === "9" && AS_DIGIT[ch]) out += AS_DIGIT[ch];
+      else if (want === "A" && AS_LETTER[ch]) out += [...AS_LETTER[ch]].map(o => [o, good.filter(g => g[i].toUpperCase() === o).length]).sort((a, b) => b[1] - a[1])[0][0];
+      else return null;
+    }
+    return out;
+  };
+  const out = vals.map(v => {
+    if (!v || v.includes("\n") || shape(v) === top) return { v };
+    let s = v.replace(/\s+/g, ""), f = fit(s);
+    if (!f && s.length === top.length + 1 && /^[1|lI]/.test(s)) f = fit(s.slice(1)); // a table line read as 1
+    if (!f && s.length === top.length + 1) { // one letter read twice ("M0O1"): drop one of the look-alike pair
+      const one = new Set([...s].flatMap((c, i) => i + 1 < s.length && (AS_DIGIT[c] === s[i + 1] || AS_DIGIT[s[i + 1]] === c) ? [fit(s.slice(0, i) + s.slice(i + 1)), fit(s.slice(0, i + 1) + s.slice(i + 2))] : []).filter(Boolean));
+      if (one.size === 1) f = [...one][0];
+    }
+    if (!f && s.length === top.length + 1) { // one extra character: fixed only if every way gives the same
+      const all = new Set([...s].map((_, i) => fit(s.slice(0, i) + s.slice(i + 1))).filter(Boolean));
+      if (all.size === 1) f = [...all][0];
+    }
+    return f ? { v: f, was: v } : { v, odd: true };
+  });
+  out.shape = top;
+  return out;
+}
+
+function plainTable(pages) {
+  const recs = [], title = [];
+  let cols = null, edges = null, notesAt = null, group = "", rec = null, anyGroup = false, anyNotes = false;
+  pages.forEach((page, pi) => {
+    const lines = toLines(page.items);
+    const starts = lines.map(headingCols);
+    if (!cols && !starts.some(Boolean)) return;
+    lines.forEach((l, li) => {
+      if (starts[li]) {
+        // the heading printed again over the next group: the same columns, at their new places. Stray text read
+        // on the heading row (a note written beside it) is not a column.
+        const h = starts[li], same = cols && cols.map(c => h.find(x => x.name.toLowerCase() === c.name.toLowerCase()));
+        if (!cols) cols = h;
+        else if (same.filter(Boolean).length >= Math.min(3, cols.length)) cols = cols.map((c, k) => same[k] ? { ...same[k], name: c.name } : c);
+        rec = null;
+        const next = starts.findIndex((s, j) => j > li && s);
+        // measured on rows with a figure in them: a group name ("MUTIARA MAS") runs across the gap between columns
+        const rows = lines.slice(li + 1, next < 0 ? lines.length : next).filter(x => /\d/.test(x.text));
+        ({ edges, notesAt } = columnEdges(cols, rows.flatMap(x => x.items.filter(it => real(it, x.items)))));
+        return;
+      }
+      if (!cols) { if (/\p{L}{2}/u.test(l.text) && !JUNK.test(l.text.trim())) title.push(l.chunks.map(c => c.text).join(" ")); return; }
+      const cells = cols.map(() => []), notes = [];
+      for (const it of [...l.items].sort((a, b) => a.x - b.x)) {
+        if (!real(it, l.items)) continue;
+        const xc = it.x + it.w / 2;
+        if (notesAt != null && it.x >= notesAt - 1) notes.push(it);
+        else cells[edges.filter(e => xc > e).length].push(it);
+      }
+      const used = cells.map(c => c.length > 0), words = cells.flat();
+      if (!words.length) { if (notes.length && rec) { rec.notes.push(notes); anyNotes = true; } return; }
+      // a group name: text from the first column only (perhaps running into the second), no digits, a few words
+      if (used[0] && used.every((u, k) => !u || k <= 1) && words.length <= 5 && !words.some(w => /\d/.test(w.str))) {
+        group = words.map(w => w.str).join(" "); anyGroup = true; rec = null; return;
+      }
+      // page and the x range of each of its columns: where a cell can be cut out of the picture to read it again
+      if (used[0] || !rec) { rec = { group, cells: cols.map(() => []), notes: [], page: pi, xr: cols.map((c, k) => [k ? edges[k - 1] : null, k < edges.length ? edges[k] : notesAt]) }; recs.push(rec); }
+      cells.forEach((c, k) => c.length && rec.cells[k].push(c));
+      if (notes.length) { rec.notes.push(notes); anyNotes = true; }
+    });
+  });
+  // a real table: at least 2 records with 2 or more columns filled
+  if (!cols || recs.filter(r => r.cells.filter(c => c.length).length >= 2).length < 2) return null;
+  return tableOut({ recs, cols, title, anyGroup, anyNotes });
+}
+
+// the records' words -> the table as printed (run again after cells are read a second time)
+function tableOut(src) {
+  const { recs, cols, title, anyGroup, anyNotes } = src;
+
+  // each column's values. A column of amounts keeps the amount as a number; a year printed under it
+  // ("2019", "2020.00") gets a column of its own.
+  // words of a line joined as printed: "1,TAMAN" stays together when OCR split it at the comma
+  const text = ls => ls.map(ws => ws.map((w, i) => (i && w.x - (ws[i - 1].x + ws[i - 1].w) > w.h * 0.3 ? " " : i ? "" : "") + w.str).join("")).join("\n");
+  const confs = ls => ls.flat().map(w => w.conf);
+  const names = [], kinds = {}, uniq = n => { let m = n, i = 2; while (names.includes(m)) m = `${n} ${i++}`; names.push(m); return m; };
+  const t = { src, names: [], shapes: {}, title: title[title.length - 1] || "", columns: [], kinds, rows: recs.map(() => ({})), conf: recs.map(() => ({})), checks: recs.map(() => []) };
+  if (anyGroup) { t.columns.push(uniq("GROUP")); recs.forEach((r, i) => { t.rows[i].GROUP = r.group; }); }
+  cols.forEach((c, k) => {
+    const name = uniq(c.name);
+    t.columns.push(name); t.names[k] = name;
+    const firsts = recs.map(r => r.cells[k][0]).filter(Boolean);
+    const isMoney = firsts.length && firsts.filter(ws => ws.some(w => MONEY.test(w.str))).length >= firsts.length * 0.6;
+    if (!isMoney) {
+      kinds[name] = "text";
+      recs.forEach((r, i) => { if (r.cells[k].length) { t.rows[i][name] = text(r.cells[k]); t.conf[i][name] = median(confs(r.cells[k])); } });
+      const fixed = fixCodes(t.rows.map(row => row[name]));
+      if (fixed) { kinds[name] = "code"; t.shapes[name] = fixed.shape; }
+      if (fixed) fixed.forEach((f, i) => {
+        if (f?.was) { t.rows[i][name] = f.v; t.checks[i].push(`${name} read as "${f.was}"`); }
+        else if (f?.odd) t.checks[i].push(`${name} "${f.v}" does not look like the others`);
+      });
+      return;
+    }
+    kinds[name] = "money";
+    // a figure can come out in pieces ("7,882.9 8") or with a pen stroke in front ("—2019")
+    const clean = s => s.replace(/^[^\d\-]+|[^\d]+$/g, "");
+    const yname = recs.some(r => r.cells[k].slice(1).some(ws => YEAR.test(clean(ws.map(w => w.str).join(""))) || ws.some(w => YEAR.test(clean(w.str))))) ? uniq("YEAR") : null;
+    if (yname) { t.columns.push(yname); kinds[yname] = "year"; }
+    recs.forEach((r, i) => {
+      if (!r.cells[k].length) return;
+      let m = null, y = null; const rest = [];
+      const conf = ws => Math.min(...ws.map(w => w.conf ?? 100));
+      for (const ws of r.cells[k]) {
+        const v = clean(ws.map(w => w.str).join(""));
+        if (m && yname && !y && YEAR.test(v)) y = { v, c: conf(ws) };
+        else if (!m && MONEY.test(v)) m = { v, c: conf(ws) };
+        else for (const w of ws) {
+          const s = clean(w.str);
+          if (!m && MONEY.test(s)) m = { v: s, c: conf([w]) };
+          else if (m && yname && !y && YEAR.test(s)) y = { v: s, c: conf([w]) };
+          else if (w.str.replace(/[^\p{L}\p{N}]/gu, "").length > 2) rest.push(w);
+        }
+      }
+      t.rows[i][name] = m ? m.v : rest.map(w => w.str).join(" "); t.conf[i][name] = m ? m.c : conf(rest.length ? rest : r.cells[k].flat());
+      if (y) { t.rows[i][yname] = y.v.slice(0, 4); t.conf[i][yname] = y.c; }
+      else if (yname && m) t.checks[i].push(`${yname} not read`);
+      if (!m) t.checks[i].push(`${name} is not a number`);
+      else if (rest.length) t.checks[i].push(`${name} also has "${rest.map(w => w.str).join(" ")}"`);
+    });
+  });
+  if (anyNotes) {
+    t.columns.push(uniq("NOTES"));
+    recs.forEach((r, i) => { if (r.notes.length) t.rows[i].NOTES = text(r.notes); });
+  }
+  // a cell read differently each time
+  recs.forEach((r, i) => Object.entries(r.alt || {}).forEach(([k, vs]) => t.checks[i].push(`${t.names[k]} could also be ${vs.map(v => `"${v}"`).join(" or ")}`)));
+  // OCR: cells it was less sure of (handwritten notes are always unsure, so they are not counted)
+  t.rows.forEach((row, i) => {
+    for (const [k, c] of Object.entries(t.conf[i])) if (c != null && c < LOW_CONF) t.checks[i].push(`${k} ${Math.round(c)}% sure`);
+  });
+  return t;
+}
+
 // OCR often drops a thin "/" or "." in a blurry picture: 1/2" comes out 12", 8.50 comes out 850.
 // Nothing is changed (a real 12" or 850 exists); the cell is flagged with what it may be.
 const FRACTION = { 12: "1/2", 14: "1/4", 18: "1/8", 34: "3/4", 38: "3/8", 58: "5/8", 78: "7/8", 116: "1/16", 316: "3/16",
@@ -301,6 +505,13 @@ function checkOcrSlips(doc) {
     for (const k of ["description", "code"]) {
       const hits = [...String(r[k] || "").matchAll(/(?:^|[^\d\/.\-])(\d{2,3})\s?(["”“'’°*]|in\b|inch)/gi)].filter(m => FRACTION[m[1]]);
       if (hits.length) flags[i][k] = hits.map(m => `"${m[1]}${m[2]}" may be ${FRACTION[m[1]]}"`).join(", ");
+    }
+  });
+  doc.items.forEach((r, i) => {
+    for (const k of ["description", "code"]) {
+      // a printed ½ is often misread as V2 (its small 1 and slash merge into a V): flagged, the text is left as read
+      const v = String(r[k] || ""), m = v.match(/(?:^|\s)((\d)?[VvYyl|\\]([248])|%)(?=\s|$|["”“°*'’])/);
+      if (m) flags[i][k] = [flags[i][k], `"${m[1]}" may be ${m[3] ? (m[2] ? m[2] + "-" : "") + "1/" + m[3] : "½ or ¼"}`].filter(Boolean).join(", ");
     }
   });
   for (const k of ["unit_price", "amount"]) {
@@ -363,6 +574,18 @@ const FIELDS = [
   ["terms", /\bterms?\s*[^\w\s]?\s*(\d+\s*days?|c\.?o\.?d\.?|cash)/i],
   ["bill_to", /(?:bill\s*to|sold\s*to|customer|deliver\s*to)\s*[:\-]?\s*(.+?)(?:\s{2,}|$)/i],
 ];
+
+// a document that is a plain table: its title, how sure OCR was, and what to check
+function tableDoc(doc, t) {
+  doc.table = t; doc.warnings = [];
+  doc.fields = t.title ? { title: t.title } : {}; doc.fieldConf = {}; doc.itemConf = []; doc.columns = []; doc.totals = []; doc.items = [];
+  const cs = t.conf.flatMap(c => Object.values(c)).filter(c => c != null);
+  if (cs.length) doc.valueConf = Math.round(cs.reduce((a, b) => a + b, 0) / cs.length);
+  const chk = t.checks.map((c, i) => c.length ? `row ${i + 1} (${t.rows[i][t.columns.find(k => k !== "GROUP")] || ""}): ${c.join(", ")}` : "").filter(Boolean);
+  if (chk.length) doc.warnings.push(`Check these cells: ${chk.join("; ")}.`);
+  if (t.columns.includes("NOTES")) doc.warnings.push("Text beside the table (handwriting?) is in the NOTES column. OCR reads handwriting poorly, so check it against the original.");
+  return doc;
+}
 
 // main: pages = [{items:[{str,x,y,w,h}]}]
 function convert(pages, fileName = "") {
@@ -481,6 +704,11 @@ function convert(pages, fileName = "") {
 
   if (!doc.fields.date && firstDate && /^\d{4}-\d{2}-\d{2}$/.test(firstDate[0])) { doc.fields.date = firstDate[0]; doc.fieldConf.date = firstDate[1]; }
   if (p1.length) valuesBelowLabels(doc, toLines(p1), sure);
+  // no invoice table: a plain list with its own headings (a customer list, a debtor list) is read as it is printed
+  // (never an invoice, DO, quotation or receipt: those keep their own reading even when their item table is unclear)
+  const billLike = doc.fields.invoice_no || doc.fields.do_no || p1.some(i => TITLE.test(i.str)) || toLines(p1).some(l => TITLE.test(l.text));
+  if (!doc.items.length && !billLike && (doc.table = plainTable(pages))) return tableDoc(doc, doc.table);
+  delete doc.table;
   if (!doc.items.length) headerlessItems(doc, pages);
   // a labelled customer always wins over the guess
   const guessed = !doc.fields.bill_to && !!unlabelledCustomer;
@@ -628,6 +856,27 @@ function pageSlope(lines, W) {
   let half = s.reduce((a, x) => a + x[1], 0) / 2;
   for (const [t, w] of s) if ((half -= w) <= 0) return t;
   return 0;
+}
+// A page scanned or photographed sideways (a landscape list in a portrait scan, or a scanner that marked the page
+// as turned): its lines of text run down the page. Lines of text make the ink of each pixel row go on/off
+// line by line, much more than the ink of each pixel column does, so the direction that varies most is across the
+// text. g = gray page after cleanForOcr (ruled lines already gone).
+function sideways(g, w, h) {
+  const R = new Float64Array(h), C = new Float64Array(w);
+  for (let y = 0; y < h; y++) for (let x = 0, i = y * w; x < w; x++, i++) if (g[i] < 128) { R[y]++; C[x]++; }
+  const spread = a => { // variance / mean², over the inked part only (blank margins left out)
+    let i0 = 0, i1 = a.length - 1; while (i0 < i1 && !a[i0]) i0++; while (i1 > i0 && !a[i1]) i1--;
+    let m = 0, s = 0; for (let i = i0; i <= i1; i++) m += a[i]; m /= i1 - i0 + 1;
+    for (let i = i0; i <= i1; i++) s += (a[i] - m) ** 2;
+    return m ? s / (i1 - i0 + 1) / (m * m) : 0;
+  };
+  return spread(C) > spread(R) * 1.25;
+}
+// turn a gray page a quarter turn: deg 90 = clockwise, 270 = anticlockwise
+function turnGray(g, w, h, deg) {
+  const out = new Uint8ClampedArray(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[deg === 90 ? x * h + (h - 1 - y) : (w - 1 - x) * h + y] = g[y * w + x];
+  return { g: out, w: h, h: w };
 }
 const levelItems = (items, slope) => slope ? items.map(it => ({ ...it, y: it.y + slope * (it.x + it.w / 2) })) : items;
 
@@ -885,9 +1134,17 @@ const toLayout = docs => docs.map(d => [`[${d.file}]`, ...(d.layout || []).filte
 const csvCell = v => { v = v == null ? "" : String(v); return /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
 const csvRow = a => a.map(csvCell).join(",");
 
+// a plain table (a customer list) as rows of text; a cell's lines are kept (CSV, Excel) or joined with " / "
+const tableRows = (t, join) => t.rows.map(r => t.columns.map(c => join ? String(r[c] ?? "").replace(/\n/g, " / ") : r[c] ?? ""));
+
 function toCSV(docs) {
   return docs.map(d => {
     const out = [];
+    if (d.table) {
+      out.push(csvRow(["file", d.file, ...(d.table.title ? ["title", d.table.title] : [])]), "", csvRow(d.table.columns));
+      tableRows(d.table).forEach(r => out.push(csvRow(r)));
+      return out.join("\n");
+    }
     const f = { file: d.file, ...d.fields };
     out.push(csvRow(Object.keys(f)), csvRow(Object.values(f)));
     if (d.items.length) {
@@ -902,6 +1159,11 @@ function toCSV(docs) {
 function toTXT(docs) {
   return docs.map(d => {
     const out = [`[${d.file}]`];
+    if (d.table) {
+      if (d.table.title) out.push(d.table.title);
+      out.push(d.table.columns.join(" | "), ...tableRows(d.table, true).map(r => r.join(" | ")));
+      return out.join("\n");
+    }
     const f = Object.entries(d.fields).map(([k, v]) => `${k}: ${v}`).join(" | ");
     if (f) out.push(f);
     if (d.items.length) {
@@ -916,6 +1178,11 @@ function toTXT(docs) {
 function toMD(docs) {
   const esc = v => String(v ?? "").replace(/\|/g, "\\|");
   return docs.map(d => {
+    if (d.table) {
+      const c = d.table.columns;
+      return [`## ${d.table.title || d.file}`, "", `- **file:** ${d.file}`, "", `| ${c.join(" | ")} |`, `|${c.map(() => "---").join("|")}|`,
+        ...d.table.rows.map(r => `| ${c.map(k => esc(r[k]).replace(/\n/g, "<br>")).join(" | ")} |`)].join("\n");
+    }
     const out = [`## ${d.fields.invoice_no || d.fields.do_no || d.file}`, ""];
     Object.entries({ file: d.file, ...d.fields }).forEach(([k, v]) => out.push(`- **${k}:** ${v}`));
     out.push("");
@@ -962,6 +1229,7 @@ function toXlsx(docs) {
   const IH = ["Date", "Supplier", "DO / Invoice No", "PO No", "Item", "Description", "Qty", "UOM", "Unit Price", "Amount", "Check", "File"];
   const irows = [];
   for (const d of docs) {
+    if (d.table) continue;
     const base = r => [cell(d.fields.date, "date", fc(d, "date")), cell(d.fields.supplier, "", fc(d, "supplier")),
       cell(docNo(d), "", fc(d, d.fields.do_no ? "do_no" : "invoice_no")), cell(d.fields.po_no, "", fc(d, "po_no"))];
     if (!d.items.length) { irows.push([...base(), cell(""), cell("(no item rows found)"), cell(""), cell(""), cell(""), cell(""), cell(d.warnings.join(" ")), cell(d.file)]); continue; }
@@ -978,11 +1246,44 @@ function toXlsx(docs) {
     });
   }
   const wb = XLSX.utils.book_new();
+
+  // a plain table (a customer list): one sheet each, its columns as printed. Amounts and years are numbers,
+  // a cell's lines stay lines (wrapped), and a TOTAL row adds up the amounts.
+  const sheetNames = new Set();
+  for (const d of docs.filter(d => d.table)) {
+    const t = d.table, cols = [...t.columns, "Check"];
+    const TOP = { alignment: { vertical: "top", wrapText: true } };
+    const rows = t.rows.map((r, i) => cols.map(k => {
+      if (k === "Check") return cell(t.checks[i].length ? "Check: " + t.checks[i].join(", ") : "");
+      const kind = t.kinds[k], v = r[k];
+      const c = kind === "money" ? cell(v, "money", t.conf[i][k]) : kind === "year" && /^\d{4}$/.test(v || "") ? { t: "n", v: +v, z: "0" } : cell(v, "", t.conf[i][k]);
+      if (t.checks[i].some(m => m.startsWith(k + " ") || m.startsWith(k + ' "'))) c.s = CHECK;
+      c.s = { ...(c.s || {}), ...TOP };
+      return c;
+    }));
+    const money = cols.map((k, j) => t.kinds[k] === "money" ? j : -1).filter(j => j >= 0);
+    if (money.length) {
+      const n = rows.length + 1, B = { font: { bold: true }, border: { top: { style: "thin", color: { rgb: "999999" } } } };
+      rows.push(cols.map((k, j) => j === 0 ? { t: "s", v: "TOTAL", s: B } : money.includes(j)
+        ? { t: "n", f: `SUM(${XLSX.utils.encode_col(j)}2:${XLSX.utils.encode_col(j)}${n})`, v: t.rows.reduce((a, r) => a + (isNum(r[k]) ? +num(r[k]) : 0), 0), z: "#,##0.00", s: B }
+        : { t: "s", v: "", s: B }));
+    }
+    const width = k => Math.min(50, Math.max(k.length + 2, ...t.rows.flatMap(r => String(r[k] ?? "").split("\n").map(x => x.length + 1))));
+    const ws = sheet(cols, rows, cols.map(k => k === "Check" ? 40 : width(k)));
+    if (money.length) ws["!autofilter"].ref = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length - 1, c: cols.length - 1 } });
+    ws["!rows"] = [{}, ...t.rows.map(r => ({ hpt: 15 * Math.max(1, ...t.columns.map(k => String(r[k] ?? "").split("\n").length)) }))];
+    let name = (t.title || d.file.replace(/\.\w+$/, "")).replace(/[\\\/?*\[\]:]/g, " ").trim().slice(0, 31) || "Table", base = name;
+    for (let i = 2; sheetNames.has(name.toLowerCase()); i++) name = `${base.slice(0, 28)} ${i}`;
+    sheetNames.add(name.toLowerCase());
+    XLSX.utils.book_append_sheet(wb, ws, name);
+  }
+  const plain = docs.filter(d => !d.table);
+  if (!plain.length) return wb;
   XLSX.utils.book_append_sheet(wb, sheet(IH, irows, [11, 30, 14, 13, 6, 45, 8, 7, 11, 12, 28, 22]), "Items");
 
   // Documents
   const DH = ["File", "Date", "Supplier", "DO No", "Invoice No", "PO No", "Customer", "Terms", "Items", "Total", "OCR sure %", "Notes"];
-  const drows = docs.map(d => {
+  const drows = plain.map(d => {
     const t = d.totals.find(([k]) => /grand|^total$|nett?/.test(k)) || d.totals.find(([k]) => /sub/.test(k));
     const sum = d.items.reduce((a, r) => a + (isNum(r.amount) ? +r.amount : isNum(r.qty) && isNum(r.unit_price) ? r.qty * r.unit_price : 0), 0);
     return [cell(d.file), cell(d.fields.date, "date", fc(d, "date")), cell(d.fields.supplier, "", fc(d, "supplier")), cell(d.fields.do_no, "", fc(d, "do_no")),
@@ -1025,11 +1326,11 @@ function ocrItems(data, H) {
     const h = hs[Math.floor(hs.length / 2)] || 10;
     // placed on the line's baseline: big and small print in one row share it, and letters like g/p/y don't move it
     const b = ln.baseline, bw = b ? b.x1 - b.x0 : 0;
-    for (const wd of ws) {
+    ws.forEach((wd, wi) => {
       const xc = (wd.bbox.x0 + wd.bbox.x1) / 2;
       const base = bw > 0 ? b.y0 + (xc - b.x0) * (b.y1 - b.y0) / bw : wd.bbox.y1;
-      items.push({ str: wd.text, x: wd.bbox.x0, y: H - base, w: wd.bbox.x1 - wd.bbox.x0, h, ln: li, conf: wd.confidence }); // ln: which Tesseract line
-    }
+      items.push({ str: wd.text, x: wd.bbox.x0, y: H - base, w: wd.bbox.x1 - wd.bbox.x0, h, ln: li, conf: wd.confidence, box: wd.bbox }); // ln: which Tesseract line; box: where in the picture read
+    });
   });
   return items;
 }
@@ -1048,8 +1349,122 @@ async function ocrCanvas(canvas, label) {
   ocrLabel = label; $("stats").textContent = label;
   const W = canvas.width, H = canvas.height;
   const g = cleanForOcr(canvas.getContext("2d").getImageData(0, 0, W, H).data, W, H);
-  const { data } = await w.recognize(grayCanvas(g, W, H));
-  return { items: levelItems(ocrItems(data, H), pageSlope(data.lines, W)), conf: Math.round(data.confidence || 0), sharp: sharpIn(canvas, W, H) };
+  const read = async (g, W, H) => {
+    const { data } = await w.recognize(grayCanvas(g, W, H));
+    return { items: levelItems(ocrItems(data, H), pageSlope(data.lines, W)), conf: Math.round(data.confidence || 0), img: { g, w: W, h: H } };
+  };
+  let best = null;
+  if (sideways(g, W, H)) {
+    // sideways page: read it turned upright. Which way is up is not known, so the other way is tried
+    // too unless the first one reads well (upside-down text reads with low confidence)
+    for (const deg of [270, 90]) {
+      const t = turnGray(g, W, H, deg), r = await read(t.g, t.w, t.h);
+      r.turned = deg;
+      if (!best || r.conf > best.conf) best = r;
+      if (best.conf >= 75) break;
+    }
+    // read poorly both ways: perhaps it was not sideways after all
+    if (best.conf < 50) { const r = await read(g, W, H); if (r.conf > best.conf) best = r; }
+  } else best = await read(g, W, H);
+  return { ...best, sharp: sharpIn(canvas, W, H) };
+}
+
+// ===== second reading of table cells =====
+// One reading of a whole page misses things in a table: a pen circle round an amount hides its first digit, a
+// code loses a letter. So the cells that matter (amounts, years, codes) and the ones OCR was unsure of are cut
+// out one by one, enlarged, and read again as one line of text: once as any text, once allowing only the
+// characters such a value uses. Where 2 of the 3 readings agree, that value is kept. Where none agree, the
+// surest one in the right form is kept and the cell is flagged with the other readings.
+function cellCanvas(img, x0, y0, x1, y1, scale, dark) {
+  x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0)); x1 = Math.min(img.w, Math.ceil(x1)); y1 = Math.min(img.h, Math.ceil(y1));
+  const cw = x1 - x0, ch = y1 - y0; if (cw < 4 || ch < 4) return null;
+  const crop = new Uint8ClampedArray(cw * ch);
+  for (let y = 0; y < ch; y++) crop.set(img.g.subarray((y0 + y) * img.w + x0, (y0 + y) * img.w + x1), y * cw);
+  // dark: only the blackest ink is kept. Printed figures are black; a pen circle or tick over them is greyer.
+  if (dark) for (let i = 0; i < crop.length; i++) crop[i] = crop[i] < 110 ? 0 : 255;
+  const pad = 20, cv = document.createElement("canvas");
+  cv.width = Math.round(cw * scale) + pad * 2; cv.height = Math.round(ch * scale) + pad * 2;
+  const g = cv.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, cv.width, cv.height);
+  g.imageSmoothingQuality = "high"; g.drawImage(grayCanvas(crop, cw, ch), pad, pad, cw * scale, ch * scale);
+  return cv;
+}
+
+async function rereadTable(doc, pages) {
+  const t = doc.table, { recs } = t.src, w = await getOcr();
+  const shape = v => v.replace(/\d/g, "9").replace(/\p{L}/gu, "A");
+  const figure = s => s.replace(/\s+/g, "").replace(/^[^\d\-]+|[^\d]+$/g, "");
+  const jobs = [];
+  recs.forEach(r => r.cells.forEach((lines, k) => {
+    const name = t.names[k], kind = t.kinds[name], img = pages[r.page]?.img;
+    if (!img) return;
+    lines.forEach((ws, li) => {
+      if (!ws.every(x => x.box)) return;
+      const low = Math.min(...ws.map(x => x.conf ?? 100));
+      if (kind === "money" || (kind === "code" && li === 0) || low < 60) jobs.push({ r, k, li, ws, kind, img });
+    });
+  }));
+  // an amount with no year read under it (a year struck through with a pen): look where the year sits in the other records
+  const mainOf = ws => ws.reduce((p, q) => q.str.replace(/[^\p{L}\p{N}]/gu, "").length > p.str.replace(/[^\p{L}\p{N}]/gu, "").length ? q : p);
+  if (Object.values(t.kinds).includes("year")) recs.forEach(r => r.cells.forEach((lines, k) => {
+    if (t.kinds[t.names[k]] !== "money" || lines.length !== 1 || !lines[0].every(x => x.box) || !pages[r.page]?.img) return;
+    const steps = recs.filter(o => o.page === r.page && o.cells[k].length >= 2 && o.cells[k].slice(0, 2).every(ws => ws.every(x => x.box)))
+      .map(o => mainOf(o.cells[k][1]).box.y0 - mainOf(o.cells[k][0]).box.y0);
+    const step = median(steps); if (!step) return;
+    const m = mainOf(lines[0]);
+    jobs.push({ r, k, li: 1, kind: "money", img: pages[r.page].img, probe: true, ws: [{ ...m, str: "", conf: 0, box: { ...m.box, y0: m.box.y0 + step, y1: m.box.y1 + step } }] });
+  }));
+  let n = 0;
+  for (const j of jobs) {
+    $("stats").textContent = `Checking table cells… ${++n} of ${jobs.length}`;
+    const { ws, img, r, k } = j;
+    // height from the main word: a pen stroke read as a "word" can be far taller than the text
+    const main = ws.reduce((p, q) => q.str.replace(/[^\p{L}\p{N}]/gu, "").length > p.str.replace(/[^\p{L}\p{N}]/gu, "").length ? q : p);
+    const y0 = main.box.y0, y1 = main.box.y1, lh = y1 - y0;
+    const [a, b] = r.xr[k];
+    const x0 = a ?? Math.min(...ws.map(x => x.box.x0)) - lh * 2, x1 = b ?? Math.max(...ws.map(x => x.box.x1)) + lh * 2;
+    const scale = Math.min(3, Math.max(1, 48 / lh));
+    const cv = cellCanvas(img, x0, y0 - lh * 0.35, x1, y1 + lh * 0.35, scale);
+    if (!cv) continue;
+    const reads = j.probe ? [] : [{ v: ws.map(x => x.str).join(" "), c: Math.min(...ws.map(x => x.conf ?? 100)) }];
+    const allow = j.kind === "money" ? "0123456789,.-" : j.kind === "code" ? "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-." : null;
+    // figures and codes: also a tight cut of the blackest ink only, so pen marks round them are gone
+    const tight = allow && cellCanvas(img, x0, y0 - lh * 0.15, x1, y1 + lh * 0.15, scale, true);
+    const ways = allow ? [[cv, ""], [cv, allow], [tight, ""], [tight, allow]] : [[cv, ""]];
+    for (const [c, only] of ways) {
+      if (!c) continue;
+      await w.setParameters({ tessedit_pageseg_mode: "7", tessedit_char_whitelist: only });
+      const { data } = await w.recognize(c);
+      const v = (data.text || "").replace(/\s+/g, " ").trim();
+      // with only some characters allowed OCR gives no confidence (0): counted as middling
+      if (v) reads.push({ v, c: only && !data.confidence ? 50 : data.confidence || 0 });
+    }
+    // what form the value must have, and how readings are compared
+    let norm = v => v, ok = v => !!v;
+    // amounts are compared by value (one reading may drop the comma), and written with commas
+    if (j.kind === "money") {
+      norm = v => { v = figure(v); if ((v.match(/\./g) || []).length > 1) v = v.replace(/\.(?=.*\.)/g, ","); return YEAR.test(v) ? v.slice(0, 4) : MONEY.test(v) ? (+v.replace(/,/g, "")).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : v; };
+      ok = v => MONEY.test(v) || YEAR.test(v);
+    } else if (j.kind === "code") { norm = v => v.replace(/\s+/g, "").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""); ok = v => shape(v) === t.shapes[t.names[k]]; }
+    const good = reads.map((x, i) => ({ ...x, v: norm(x.v), first: i === 0 && !j.probe })).filter(x => ok(x.v));
+    let pick = null, conf;
+    if (j.kind === "money" || j.kind === "code") {
+      const votes = new Map(); for (const x of good) votes.set(x.v, [...(votes.get(x.v) || []), x]);
+      const [v, xs] = [...votes].sort((p, q) => q[1].length - p[1].length || Math.max(...q[1].map(x => x.c)) - Math.max(...p[1].map(x => x.c)))[0] || [];
+      if (!v || (j.probe && (xs.length < 2 || !YEAR.test(v)))) continue;
+      pick = v; conf = xs.length >= 2 ? Math.max(90, ...xs.map(x => x.c)) : good.length === 1 && xs[0].first && xs[0].c >= 85 ? xs[0].c : Math.min(60, xs[0].c);
+      const others = [...new Set(good.map(x => x.v).filter(o => o !== v))];
+      if (xs.length < 2 && others.length) (r.alt ||= {})[k] = others;
+    } else {
+      // text: the second reading is used only if OCR was clearly surer of it
+      // marks at either end of the line (a pen stroke, a table line) are dropped
+      if (reads[1]) reads[1].v = reads[1].v.replace(/^(?:[^\p{L}\p{N}(]+\s*|[\p{L}\p{N}]\s+(?=\S{3}))+/u, "").replace(/(?:\s+[^\p{L}\p{N}.,)]+)+$/u, "");
+      const x = reads[1]; if (!x || x.c < 80 || x.c < reads[0].c + 15 || x.v.length < reads[0].v.length * 0.6) continue;
+      pick = x.v; conf = x.c;
+    }
+    r.cells[k][j.li] = [{ ...ws[0], str: pick, conf, w: ws[ws.length - 1].x + ws[ws.length - 1].w - ws[0].x }];
+  }
+  await w.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "" });
+  tableDoc(doc, tableOut(t.src));
 }
 
 // draw at about 3200 px wide: small text is read much better when letters are ~30 px tall
@@ -1085,6 +1500,8 @@ async function readPdf(file) {
       await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
       const r = await ocrCanvas(cv, `Reading scanned page ${i} of ${file.name}…`);
       items = r.items; confs.push(r.conf); sharps.push(r.sharp);
+      pages.push({ items, ocr: true, img: r.img });
+      continue;
     } else raw += items.reduce((b, t) => b + t.str.length + 1, 0);
     pages.push({ items, ocr: scanned });
   }
@@ -1093,7 +1510,7 @@ async function readPdf(file) {
 
 async function readImage(file) {
   const r = await ocrCanvas(await imageToCanvas(file), `Reading text from ${file.name}…`);
-  return { pages: [{ items: r.items, ocr: true }], raw: 0, confs: [r.conf], sharps: [r.sharp] };
+  return { pages: [{ items: r.items, ocr: true, img: r.img }], raw: 0, confs: [r.conf], sharps: [r.sharp] };
 }
 
 const isPdf = f => f.type === "application/pdf" || /\.pdf$/i.test(f.name);
@@ -1106,6 +1523,8 @@ async function addFiles(files) {
     try {
       const { pages, raw, confs, sharps = [] } = isPdf(f) ? await readPdf(f) : await readImage(f);
       const d = convert(pages, f.name);
+      if (d.table && pages.some(p => p.img)) await rereadTable(d, pages);
+      pages.forEach(p => delete p.img);
       if (confs.length) {
         const c = Math.round(confs.reduce((a, b) => a + b, 0) / confs.length);
         d.ocrConf = c;
@@ -1143,7 +1562,7 @@ function render() {
 function updateStats() {
   if (!docs.length) return;
   const outTok = Math.round($("out").value.length / 4);
-  const rows = docs.reduce((a, d) => a + d.items.length, 0);
+  const rows = docs.reduce((a, d) => a + (d.table ? d.table.rows.length : d.items.length), 0);
   // reading the files itself: PDF skill instructions (once) + per-file tool calls + raw text as JSON, or ~1,600 per image it views
   const pdfTok = (usedPdfSkill ? SKILL_TOK : 0) + costTok;
   const pct = Math.max(0, Math.round((1 - outTok / pdfTok) * 100));
